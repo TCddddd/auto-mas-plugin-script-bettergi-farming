@@ -806,7 +806,9 @@ def test_shareable_model_contains_hidden_defaults_field(tmp_path):
     from bettergi_farming_adapter.config import BetterGIFarmingUserConfig
     from bettergi_farming_adapter.tools import config_source
 
-    fields = BetterGIFarmingUserConfig.model_fields["one_dragon"].annotation.model_fields
+    fields = BetterGIFarmingUserConfig.model_fields[
+        "one_dragon"
+    ].annotation.model_fields
     assert "auto_fight_defaults" in fields
     assert fields["auto_fight_defaults"].default_factory() == "{}"
     assert fields["default_advanced_strategy"].default_factory() == "默认高级策略"
@@ -836,7 +838,8 @@ def test_plugin_styles_not_double_scoped():
         )
         header, _, inner = built.partition("\n")
         assert (
-            header == '@scope (.mas-plugin-root[data-plugin-id="bettergi_farming_adapter"]) {'
+            header
+            == '@scope (.mas-plugin-root[data-plugin-id="bettergi_farming_adapter"]) {'
         )
         assert ".mas-plugin-root" not in inner
         if name == "user.css":
@@ -854,7 +857,10 @@ async def test_shared_defaults_roundtrip_through_api_service(monkeypatch, tmp_pa
     from app.plugin.types import PluginState
 
     from bettergi_farming_adapter import api_service
-    from bettergi_farming_adapter.config import BetterGIFarmingConfig, BetterGIFarmingUserConfig
+    from bettergi_farming_adapter.config import (
+        BetterGIFarmingConfig,
+        BetterGIFarmingUserConfig,
+    )
     from bettergi_farming_adapter.plugin import Plugin as Adapter
 
     registry = PluginRegistryCollection.build()
@@ -862,7 +868,10 @@ async def test_shared_defaults_roundtrip_through_api_service(monkeypatch, tmp_pa
     record_id = registry.add(
         PluginRecord,
         payload={
-            "info": {"plugin_name": "bettergi_farming_adapter", "state": PluginState.ENABLED}
+            "info": {
+                "plugin_name": "bettergi_farming_adapter",
+                "state": PluginState.ENABLED,
+            }
         },
     )
     await registry.commit()
@@ -889,7 +898,9 @@ async def test_shared_defaults_roundtrip_through_api_service(monkeypatch, tmp_pa
     uid, user = await Config.add_user(sid)
     uid = str(uid)
     await user.update(
-        BetterGIFarmingUserConfig.model_validate({"one_dragon": {"plan": '{"steps":[]}'}}),
+        BetterGIFarmingUserConfig.model_validate(
+            {"one_dragon": {"plan": '{"steps":[]}'}}
+        ),
         check_visibility=False,
     )
 
@@ -913,7 +924,9 @@ async def test_shared_defaults_roundtrip_through_api_service(monkeypatch, tmp_pa
     assert user.one_dragon.plan == '{"steps":[]}'  # 写独立适配层字段，不碰 Plan
 
     # shared：字段转由托管 Shared 承载，同一份记录供共享账号读取。
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     shared_saved = await api_service.save_autofight_defaults(
         sid, uid, {"enabled": True, "swimmingEnabled": False}
     )

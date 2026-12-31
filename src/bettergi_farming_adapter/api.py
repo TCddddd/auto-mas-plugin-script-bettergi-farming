@@ -910,7 +910,9 @@ async def open_bettergi_path_api(req: BetterGIFarmingOpenPathIn = Body(...)) -> 
     operation_id="get_bettergi_auto_pathing_tree_api_api_scripts_bettergi_auto_pathing_tree_get",
     openapi_extra={"x-auto-mas-mcp": True},
 )
-async def get_bettergi_auto_pathing_tree_api(scriptId: str) -> BetterGIFarmingPathingTreeOut:
+async def get_bettergi_auto_pathing_tree_api(
+    scriptId: str,
+) -> BetterGIFarmingPathingTreeOut:
     """返回 BetterGI 地图追踪目录树：{RootPath}/User/AutoPathing 的递归结构。
 
     节点：``{name, dirs, files}``，``files`` 为路径文件名（不含 ``.json``、含相对目录前缀），

@@ -53,7 +53,10 @@ from auto_mas_core.host.task_run_flow import point
 from auto_mas_core.host.utils import get_logger
 from auto_mas_core.host.utils_process_operations import is_process_stopped
 
-from bettergi_farming_adapter.config import BetterGIFarmingConfig, BetterGIFarmingUserConfig
+from bettergi_farming_adapter.config import (
+    BetterGIFarmingConfig,
+    BetterGIFarmingUserConfig,
+)
 from bettergi_farming_adapter.tools import game_info
 
 logger = get_logger("原神更新 BetterGI")

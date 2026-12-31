@@ -12,7 +12,10 @@ from app.plugin.calls import CallGate
 from app.plugin.types import PluginState
 
 from bettergi_farming_adapter import api_service
-from bettergi_farming_adapter.config import BetterGIFarmingConfig, BetterGIFarmingUserConfig
+from bettergi_farming_adapter.config import (
+    BetterGIFarmingConfig,
+    BetterGIFarmingUserConfig,
+)
 from bettergi_farming_adapter.plugin import Plugin as Adapter
 from bettergi_farming_adapter.tools import backup_archive, config_source, one_dragon
 
@@ -29,7 +32,10 @@ async def _host(monkeypatch):
     record_id = registry.add(
         PluginRecord,
         payload={
-            "info": {"plugin_name": "bettergi_farming_adapter", "state": PluginState.ENABLED}
+            "info": {
+                "plugin_name": "bettergi_farming_adapter",
+                "state": PluginState.ENABLED,
+            }
         },
     )
     await registry.commit()
@@ -82,7 +88,9 @@ async def test_shared_account_points_at_default_owner(monkeypatch, tmp_path):
     uid = str(user.uid)
     assert user.info.config_path == str(tmp_path / "data" / str(script.uid) / uid)
 
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     assert user.info.config_path == str(tmp_path / "data" / str(script.uid) / "Default")
     # 来源派生开关保持旧语义（shared/independent=开、native=关）
     assert user.info.if_quick_config is True
@@ -104,7 +112,9 @@ async def test_switch_to_shared_seeds_fields_and_files_once(monkeypatch, tmp_pat
         seed, {"TaskDefinitions": {"a": "自动秘境"}, "TaskOrder": ["a"]}
     )
 
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
 
     shared = script.shared
     assert shared.plan == '{"steps": []}'
@@ -118,10 +128,14 @@ async def test_switch_to_shared_seeds_fields_and_files_once(monkeypatch, tmp_pat
     # 第二个账号切共享：已播种过 → 不覆盖（各自保留自己的独立字段，切回时还在）
     _, other = await Config.add_user(sid)
     await other.update(
-        BetterGIFarmingUserConfig.model_validate({"one_dragon": {"plan": '{"steps":[1]}'}}),
+        BetterGIFarmingUserConfig.model_validate(
+            {"one_dragon": {"plan": '{"steps":[1]}'}}
+        ),
         check_visibility=False,
     )
-    await other.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await other.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     assert script.shared.plan == '{"steps": []}'
     assert other.one_dragon.plan == '{"steps":[1]}'
 
@@ -204,7 +218,9 @@ async def test_shared_right_pane_settings_write_default_copy(monkeypatch, tmp_pa
 
     script, user = await _script_with_user(monkeypatch, tmp_path)
     sid, uid = str(script.uid), str(user.uid)
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
 
     await api_service.save_one_dragon_settings(
         sid,
@@ -235,7 +251,9 @@ async def test_shared_teapot_purchase_day_is_written_to_default_copy(
 
     script, user = await _script_with_user(monkeypatch, tmp_path)
     sid, uid = str(script.uid), str(user.uid)
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     purchase = ["星期四", "须臾树脂", "祝圣精华"]
 
     await api_service.save_one_dragon_settings(
@@ -280,7 +298,9 @@ async def test_unchanged_legacy_purchase_does_not_block_plan_or_other_settings(
 
     script, user = await _script_with_user(monkeypatch, tmp_path)
     sid, uid = str(script.uid), str(user.uid)
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     legacy = ["须臾树脂"]
     default_copy = one_dragon.per_owner_one_dragon_path(
         sid, "Default", one_dragon.launch_slot_name()
@@ -315,7 +335,9 @@ async def test_changed_invalid_purchase_blocks_plan_and_copy_writes(
 
     script, user = await _script_with_user(monkeypatch, tmp_path)
     sid, uid = str(script.uid), str(user.uid)
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     default_copy = one_dragon.per_owner_one_dragon_path(
         sid, "Default", one_dragon.launch_slot_name()
     )
@@ -349,7 +371,9 @@ async def test_save_shared_fields_requires_shared_source(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         await api_service.save_shared_fields(sid, uid, {"plan": "{}"})
 
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     data = await api_service.save_shared_fields(
         sid, uid, {"plan": '{"steps":[1]}', "boss_claim_counts": "{}"}
     )
@@ -364,10 +388,14 @@ async def test_ensure_shared_seed_backfills_unseeded_shared(monkeypatch, tmp_pat
 
     script, user = await _script_with_user(monkeypatch, tmp_path)
     await user.update(
-        BetterGIFarmingUserConfig.model_validate({"one_dragon": {"plan": '{"steps":[7]}'}}),
+        BetterGIFarmingUserConfig.model_validate(
+            {"one_dragon": {"plan": '{"steps":[7]}'}}
+        ),
         check_visibility=False,
     )
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
 
     # 模拟「共享段为空且没有播种标记」的存量配置（如加载时钩子未跑）
     script.shared.seeded_at = ""
@@ -380,7 +408,9 @@ async def test_ensure_shared_seed_backfills_unseeded_shared(monkeypatch, tmp_pat
 
     # 幂等：已播种不覆盖
     await user.update(
-        BetterGIFarmingUserConfig.model_validate({"one_dragon": {"plan": '{"steps":[8]}'}}),
+        BetterGIFarmingUserConfig.model_validate(
+            {"one_dragon": {"plan": '{"steps":[8]}'}}
+        ),
         check_visibility=False,
     )
     await config_source.ensure_shared_seed(script, user)
@@ -423,7 +453,9 @@ async def test_copy_task_config_both_directions(monkeypatch, tmp_path):
     assert (default_dir / "ScriptGroup" / "g.json").is_file()
 
     # 共享 → 独立（先切来源，再改共享侧内容）
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     script.shared.plan = '{"steps":[2]}'
     await script.commit()
     (default_dir / "ScriptGroup" / "g.json").write_text(
@@ -442,7 +474,9 @@ async def test_copy_task_config_both_directions(monkeypatch, tmp_path):
 
 async def test_copy_task_config_rejects_native(monkeypatch, tmp_path):
     script, user = await _script_with_user(monkeypatch, tmp_path)
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "native"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "native"}})
+    )
     with pytest.raises(ValueError):
         await api_service.copy_task_config(str(script.uid), str(user.uid))
 
@@ -462,7 +496,9 @@ async def test_copy_archives_target_side_before_overwrite(monkeypatch, tmp_path)
         '{"old": true}', encoding="utf-8"
     )
     await user.update(
-        BetterGIFarmingUserConfig.model_validate({"one_dragon": {"plan": '{"steps":[9]}'}}),
+        BetterGIFarmingUserConfig.model_validate(
+            {"one_dragon": {"plan": '{"steps":[9]}'}}
+        ),
         check_visibility=False,
     )
 
@@ -484,9 +520,13 @@ async def test_copy_archives_account_side_when_shared_is_source(monkeypatch, tmp
 
     script, user = await _script_with_user(monkeypatch, tmp_path)
     sid, uid = str(script.uid), str(user.uid)
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
     await user.update(
-        BetterGIFarmingUserConfig.model_validate({"one_dragon": {"plan": '{"steps":[4]}'}}),
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate(
+            {"one_dragon": {"plan": '{"steps":[4]}'}}
+        ),
         check_visibility=False,
     )
     account_dir = backup_archive.mas_owner_dir(sid, uid)
@@ -528,7 +568,9 @@ async def test_copy_backup_restores_overwritten_autofight_defaults(
         ),
         check_visibility=False,
     )
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     script.shared.auto_fight_defaults = json.dumps(shared_defaults)
     script.shared.plan = '{"steps":[7]}'
     await script.commit()
@@ -565,7 +607,9 @@ async def test_copy_aborts_when_target_backup_fails(monkeypatch, tmp_path):
         check_visibility=False,
     )
     await user.update(
-        BetterGIFarmingUserConfig.model_validate({"one_dragon": {"plan": '{"steps":[2]}'}}),
+        BetterGIFarmingUserConfig.model_validate(
+            {"one_dragon": {"plan": '{"steps":[2]}'}}
+        ),
         check_visibility=False,
     )
 

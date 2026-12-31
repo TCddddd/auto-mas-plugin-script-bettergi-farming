@@ -137,7 +137,9 @@ async def test_apply_boss_claim_limits_warns_without_execution_layer():
 
 
 def test_skip_limit_marker_is_reported_as_skipped():
-    from bettergi_farming_adapter.tools.one_dragon_report import parse_execution_layer_report
+    from bettergi_farming_adapter.tools.one_dragon_report import (
+        parse_execution_layer_report,
+    )
     from bettergi_farming_adapter.tools.push_log import steps_to_push_log
 
     log = "MAS_STEP_SKIP_LIMIT: uid 自动首领讨伐 已达累计成功领奖上限\nMAS_PLAN_DONE\n"

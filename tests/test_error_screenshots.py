@@ -261,7 +261,10 @@ async def test_error_screenshot_mode_defaults_to_save_only_and_roundtrips(tmp_pa
     from app.config import ConfigCollection, config_manager
     from app.utils import io
 
-    from bettergi_farming_adapter.config import BetterGIFarmingConfig, BetterGIFarmingUserConfig
+    from bettergi_farming_adapter.config import (
+        BetterGIFarmingConfig,
+        BetterGIFarmingUserConfig,
+    )
 
     sid, uid = str(uuid4()), str(uuid4())
     payload = {
@@ -296,10 +299,14 @@ async def test_error_screenshot_mode_defaults_to_save_only_and_roundtrips(tmp_pa
             }
         )
     )
-    await user.update(BetterGIFarmingUserConfig.model_validate({"notify": {"enabled": False}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"notify": {"enabled": False}})
+    )
     # 本地报错截图不依赖消息通知，关闭通知总开关后仍可修改。
     await user.update(
-        BetterGIFarmingUserConfig.model_validate({"notify": {"error_screenshot_mode": "关闭"}})
+        BetterGIFarmingUserConfig.model_validate(
+            {"notify": {"error_screenshot_mode": "关闭"}}
+        )
     )
     await config_manager.flush()
     config_manager.unregister_root(scripts)
@@ -324,7 +331,9 @@ def test_notify_mode_translations_cover_every_declarative_option():
 
     from bettergi_farming_adapter.config import BetterGIFarmingUserConfig
 
-    locale_dir = Path(__file__).resolve().parents[1] / "src/bettergi_farming_adapter/i18n"
+    locale_dir = (
+        Path(__file__).resolve().parents[1] / "src/bettergi_farming_adapter/i18n"
+    )
     locale_files = sorted(locale_dir.glob("*.json"))
     assert locale_files
     tables = {

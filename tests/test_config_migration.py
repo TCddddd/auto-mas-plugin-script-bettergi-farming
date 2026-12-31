@@ -7,7 +7,10 @@ from app.config import ConfigCollection, config_manager
 from app.core.config.upgrade import convert_legacy
 from app.utils import io
 
-from bettergi_farming_adapter.config import BetterGIFarmingConfig, BetterGIFarmingUserConfig
+from bettergi_farming_adapter.config import (
+    BetterGIFarmingConfig,
+    BetterGIFarmingUserConfig,
+)
 
 
 @pytest.mark.parametrize("legacy_children", [False, True])

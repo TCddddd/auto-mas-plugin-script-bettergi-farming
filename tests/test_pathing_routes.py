@@ -4,7 +4,9 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 from bettergi_farming_adapter.tools import pathing_routes as routes
-from bettergi_farming_adapter.tools.one_dragon_report import parse_execution_layer_report
+from bettergi_farming_adapter.tools.one_dragon_report import (
+    parse_execution_layer_report,
+)
 from bettergi_farming_adapter.tools.push_log import step_state, steps_to_push_log
 
 

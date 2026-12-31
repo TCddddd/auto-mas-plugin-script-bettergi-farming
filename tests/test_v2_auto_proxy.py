@@ -14,7 +14,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from bettergi_farming_adapter.AutoProxy import AutoProxyTask, FailureReplay
-from bettergi_farming_adapter.tools import autofight, boss_claim, flow_runner, flows, one_dragon
+from bettergi_farming_adapter.tools import (
+    autofight,
+    boss_claim,
+    flow_runner,
+    flows,
+    one_dragon,
+)
 from bettergi_farming_adapter.tools.one_dragon_plan import parse_one_dragon_plan
 from bettergi_farming_adapter.tools.run_report import step_warning_messages
 
@@ -1839,7 +1845,9 @@ async def test_cancelled_free_flow_keeps_completed_steps_rewards_and_snapshot(
         phase="执行层",
         set_state=AsyncMock(),
     )
-    from bettergi_farming_adapter.tools.one_dragon_report import parse_execution_layer_report
+    from bettergi_farming_adapter.tools.one_dragon_report import (
+        parse_execution_layer_report,
+    )
 
     raw_steps = parse_execution_layer_report("".join(log.content)) or []
     steps, events = worker._capture_v2_attempt("free", "free:1", log, raw_steps)

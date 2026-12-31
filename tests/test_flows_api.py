@@ -152,7 +152,9 @@ async def test_shared_account_saves_flows_in_shared_segment_and_native_rejects(
 ):
     script, user = await _script_with_user(monkeypatch, tmp_path)
     sid, uid = str(script.uid), str(user.uid)
-    await user.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await user.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     data = api_service.read_flows(sid, uid)
     incoming = copy.deepcopy(data["flows"])
     incoming["daily"]["rewards"]["mail"] = False
@@ -164,10 +166,14 @@ async def test_shared_account_saves_flows_in_shared_segment_and_native_rejects(
     assert user.one_dragon.flow_version == 0
     # 第二个共享账号读同一份
     _, other = await Config.add_user(sid)
-    await other.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}}))
+    await other.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "shared"}})
+    )
     assert api_service.read_flows(sid, str(other.uid))["flows"] == incoming
 
-    await other.update(BetterGIFarmingUserConfig.model_validate({"info": {"mode": "native"}}))
+    await other.update(
+        BetterGIFarmingUserConfig.model_validate({"info": {"mode": "native"}})
+    )
     with pytest.raises(ValueError, match="原生直通"):
         await api_service.save_flows(sid, str(other.uid), incoming)
 

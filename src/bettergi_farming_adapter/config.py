@@ -703,7 +703,10 @@ class BetterGIFarmingUserConfig(UserEntry):
 
 
 BetterGIFarmingUserConfig.connect(
-    BetterGIFarmingUserConfig.apply_config_source, phase="runtime", group="info", field="mode"
+    BetterGIFarmingUserConfig.apply_config_source,
+    phase="runtime",
+    group="info",
+    field="mode",
 )
 
 
@@ -827,7 +830,9 @@ class BetterGIFarmingConfig(ScriptEntry):
             else UiVisibility.HIDE
         )
 
-    users: ConfigCollection[BetterGIFarmingUserConfig] = collection(BetterGIFarmingUserConfig)
+    users: ConfigCollection[BetterGIFarmingUserConfig] = collection(
+        BetterGIFarmingUserConfig
+    )
 
     @classmethod
     def normalize_payload(cls, data):
@@ -847,7 +852,9 @@ class BetterGIFarmingConfig(ScriptEntry):
         )
 
     @staticmethod
-    def validate_root_path(_script: BetterGIFarmingConfig, event: FieldChangeEvent) -> None:
+    def validate_root_path(
+        _script: BetterGIFarmingConfig, event: FieldChangeEvent
+    ) -> None:
         """保留原编辑页对 BetterGI 安装目录的检查。"""
         path = cast(Path | None, event.value)
         if path is not None and not (path / "BetterGI.exe").is_file():
@@ -855,5 +862,8 @@ class BetterGIFarmingConfig(ScriptEntry):
 
 
 BetterGIFarmingConfig.connect(
-    BetterGIFarmingConfig.validate_root_path, phase="runtime", group="info", field="root_path"
+    BetterGIFarmingConfig.validate_root_path,
+    phase="runtime",
+    group="info",
+    field="root_path",
 )

@@ -27,7 +27,9 @@ from typing import Any, Sequence
 from auto_mas_core.host.config import ConfigEntry
 from auto_mas_core.host.core import Config
 
-from bettergi_farming_adapter.config import BetterGIFarmingConfig as RuntimeBetterGIConfig
+from bettergi_farming_adapter.config import (
+    BetterGIFarmingConfig as RuntimeBetterGIConfig,
+)
 from bettergi_farming_adapter.config import BetterGIFarmingUserConfig
 
 
@@ -1093,7 +1095,9 @@ async def save_shared_fields(
     return config_source.shared_field_payload(script_config.shared)
 
 
-def _flow_owner_fields(script_config: RuntimeBetterGIConfig, user: BetterGIFarmingUserConfig):
+def _flow_owner_fields(
+    script_config: RuntimeBetterGIConfig, user: BetterGIFarmingUserConfig
+):
     """返回 (可写任务字段对象, 待迁移 payload)。"""
 
     from .tools import config_source
@@ -1275,7 +1279,9 @@ def read_game_info(script_id: str, detect_path: str) -> dict[str, str | None]:
     return data
 
 
-def normalize_user_queue(user: BetterGIFarmingUserConfig, patch: dict[str, Any]) -> None:
+def normalize_user_queue(
+    user: BetterGIFarmingUserConfig, patch: dict[str, Any]
+) -> None:
     """保存队列时清除计划里不再被引用的战斗实例。"""
     from bettergi_farming_adapter.tools import one_dragon_plan
 
