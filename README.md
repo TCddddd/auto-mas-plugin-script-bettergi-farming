@@ -7,13 +7,13 @@
 <p align="center">BetterGI 专项的衍生版本，专注于 BetterGI 的锄大地任务，当前版本完整承接 BetterGI 专项的全部功能。</p>
 
 <p align="center">
-  <a href="https://github.com/TCddddd/BetterGI-ChuDaDi/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/TCddddd/BetterGI-ChuDaDi?style=flat-square"></a>
-  <a href="https://github.com/TCddddd/BetterGI-ChuDaDi/forks"><img alt="Forks" src="https://img.shields.io/github/forks/TCddddd/BetterGI-ChuDaDi?style=flat-square"></a>
-  <a href="https://github.com/TCddddd/BetterGI-ChuDaDi/commits/main"><img alt="最近提交" src="https://img.shields.io/github/last-commit/TCddddd/BetterGI-ChuDaDi?style=flat-square"></a>
-  <a href="https://github.com/TCddddd/BetterGI-ChuDaDi/graphs/contributors"><img alt="贡献人数" src="https://img.shields.io/github/contributors/TCddddd/BetterGI-ChuDaDi?style=flat-square"></a>
-  <a href="https://github.com/TCddddd/BetterGI-ChuDaDi/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/TCddddd/BetterGI-ChuDaDi/ci.yml?style=flat-square"></a>
+  <a href="https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/TCddddd/auto-mas-plugin-script-bettergi-farming?style=flat-square"></a>
+  <a href="https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/forks"><img alt="Forks" src="https://img.shields.io/github/forks/TCddddd/auto-mas-plugin-script-bettergi-farming?style=flat-square"></a>
+  <a href="https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/commits/main"><img alt="最近提交" src="https://img.shields.io/github/last-commit/TCddddd/auto-mas-plugin-script-bettergi-farming?style=flat-square"></a>
+  <a href="https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/graphs/contributors"><img alt="贡献人数" src="https://img.shields.io/github/contributors/TCddddd/auto-mas-plugin-script-bettergi-farming?style=flat-square"></a>
+  <a href="https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/TCddddd/auto-mas-plugin-script-bettergi-farming/ci.yml?style=flat-square"></a>
   <a href="https://pypi.org/project/auto-mas-bettergi-farming-adapter/"><img alt="PyPI" src="https://img.shields.io/pypi/v/auto-mas-bettergi-farming-adapter?style=flat-square"></a>
-  <a href="https://github.com/TCddddd/BetterGI-ChuDaDi/blob/main/LICENSE"><img alt="许可证" src="https://img.shields.io/github/license/TCddddd/BetterGI-ChuDaDi?style=flat-square"></a>
+  <a href="https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/blob/main/LICENSE"><img alt="许可证" src="https://img.shields.io/github/license/TCddddd/auto-mas-plugin-script-bettergi-farming?style=flat-square"></a>
 </p>
 
 <!-- maintainers:start -->
@@ -34,11 +34,11 @@ BetterGI锄大地基于 BetterGI 专项派生，当前版本保留 BetterGI 专�
 
 ## 问题反馈
 
-遇到问题或有功能建议，请前往 [BetterGI锄大地 Issues](https://github.com/TCddddd/BetterGI-ChuDaDi/issues) 反馈。
+遇到问题或有功能建议，请前往 [BetterGI锄大地 Issues](https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/issues) 反馈。
 
 ## 参与贡献
 
-先阅读[插件开发与调试](https://doc.auto-mas.top/developer/plugins/fundamentals/develop.html)。插件源码位于 [src](https://github.com/TCddddd/BetterGI-ChuDaDi/tree/main/src)，SDK 和第三方依赖见 [pyproject.toml](https://github.com/TCddddd/BetterGI-ChuDaDi/blob/main/pyproject.toml)。历次更新见[更新日志](https://github.com/TCddddd/BetterGI-ChuDaDi/blob/main/CHANGELOG.md)。
+先阅读[插件开发与调试](https://doc.auto-mas.top/developer/plugins/fundamentals/develop.html)。插件源码位于 [src](https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/tree/main/src)，SDK 和第三方依赖见 [pyproject.toml](https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/blob/main/pyproject.toml)。历次更新见[更新日志](https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/blob/main/CHANGELOG.md)。
 
 <details>
 <summary>开发、测试与发布说明</summary>
@@ -63,15 +63,15 @@ CI、演练和发布按插件声明的 `auto-mas-core` 依赖匹配主仓 SDK �
 
 感谢以下贡献者对本项目做出的贡献
 
-<a href="https://github.com/TCddddd/BetterGI-ChuDaDi/graphs/contributors">
+<a href="https://github.com/TCddddd/auto-mas-plugin-script-bettergi-farming/graphs/contributors">
 
-  <img src="https://contrib.rocks/image?repo=TCddddd/BetterGI-ChuDaDi" />
+  <img src="https://contrib.rocks/image?repo=TCddddd/auto-mas-plugin-script-bettergi-farming" />
 
 </a>
 
 ### Star History
 
-[![仓库 Star 趋势](https://api.star-history.com/chart?repos=TCddddd/BetterGI-ChuDaDi&type=date)](https://www.star-history.com/?repos=TCddddd/BetterGI-ChuDaDi&type=date)
+[![仓库 Star 趋势](https://api.star-history.com/chart?repos=TCddddd/auto-mas-plugin-script-bettergi-farming&type=date)](https://www.star-history.com/?repos=TCddddd/auto-mas-plugin-script-bettergi-farming&type=date)
 
 ### 官方社区
 
