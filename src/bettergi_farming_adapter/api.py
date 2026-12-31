@@ -1,0 +1,2155 @@
+#   AUTO-MAS: A Multi-Script, Multi-Config Management and Automation Software
+#   Copyright © 2024-2025 DLmaster361
+#   Copyright © 2025 MoeSnowyFox
+#   Copyright © 2025-2026 AUTO-MAS Team
+#   This file is part of AUTO-MAS.
+#   AUTO-MAS is free software: you can redistribute it and/or modify
+#   it under the terms of the GNU Affero General Public License as
+#   published by the Free Software Foundation, either version 3 of
+#   the License, or (at your option) any later version.
+#   AUTO-MAS is distributed in the hope that it will be useful,
+#   but WITHOUT ANY WARRANTY; without even the implied warranty
+#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+#   the GNU Affero General Public License for more details.
+#   You should have received a copy of the GNU Affero General Public License
+#   along with AUTO-MAS. If not, see <https://www.gnu.org/licenses/>.
+#   Contact: DLmaster_361@163.com
+"""托管管理：BetterGI 路由与端点专用模型。"""
+
+from typing import (
+    Any,
+    Dict,
+    List,
+    Literal,
+    Optional,
+)
+from uuid import UUID
+
+from auto_mas_core.host.models_schema import (
+    ComboBoxItem,
+    ComboBoxOut,
+    OutBase,
+)
+from auto_mas_core.host.task_client import client_executable_path
+from auto_mas_core.host.utils import get_logger
+from fastapi import APIRouter, Body, HTTPException, Query
+from pydantic import (
+    BaseModel,
+    Field,
+)
+
+
+class BetterGIFarmingCustomGroupOut(BaseModel):
+    """BetterGI 一条龙自定义配置组（非内置 8 组）"""
+
+    name: str = Field(..., description="配置组名称")
+    enabled: bool = Field(..., description="启用状态")
+
+
+class BetterGIFarmingCustomGroupsOut(OutBase):
+    data: List[BetterGIFarmingCustomGroupOut] = Field(
+        default_factory=list, description="一条龙自定义配置组列表"
+    )
+
+
+class BetterGIFarmingOneDragonSettingsOut(OutBase):
+    """BetterGI 一条龙设置项（右栏按任务分组展示/编辑）"""
+
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="一条龙设置项键值（camelCase，与 BGI 一条龙 JSON 顶层一致）",
+    )
+
+
+class BetterGIFarmingAutoFightDefaultsIn(BaseModel):
+    """共享 AutoFight 高级默认值写入载荷（四个内置战斗专项共用）。"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="账号ID（owner 解析用）")
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="共享 AutoFight 高级字段（enabled + values/首领结束调优展平键）",
+    )
+
+
+class BetterGIFarmingScriptGroupAutoFightIn(BaseModel):
+    """自定义 ScriptGroup 组级 AutoFight 写入载荷。"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="账号ID（owner 解析用）")
+    name: str = Field(..., min_length=1, description="配置组引用名")
+    sourceName: str | None = Field(
+        default=None,
+        description="原脚本/配置组基名（多实例首次保存时定位来源；不改变副本落盘名称）",
+    )
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="组级 autoFightEnabled 与 pathingConfig.autoFightConfig 字段",
+    )
+    owner: str | None = Field(
+        default=None,
+        description="读取时绑定的 owner（Default 或账号 UUID）；来源已切换则拒绝保存",
+    )
+
+
+class BetterGIFarmingScriptGroupWalkingIn(BaseModel):
+    """自定义 ScriptGroup 的地图追踪行走设置写入载荷。"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="账号ID（owner 解析用）")
+    name: str = Field(..., min_length=1, description="配置组实例名")
+    sourceName: str | None = Field(
+        default=None,
+        description="原脚本/配置组基名（多实例首次保存时定位来源；不改落盘实例名）",
+    )
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="原生 pathingConfig 行走字段或 teamMode/teamName 选队操作",
+    )
+    revision: str | None = Field(
+        default=None,
+        description="读取时的 owner 副本修订号；不匹配则拒绝保存以防覆盖其他页面编辑",
+    )
+    owner: str | None = Field(
+        default=None,
+        description="读取时绑定的 owner（Default 或账号 UUID）；来源已切换则拒绝保存",
+    )
+
+
+class BetterGIFarmingPlanStepIn(BaseModel):
+    """一条龙 Plan 里单个步骤的启用状态（批量写入用）"""
+
+    name: str = Field(..., description="步骤名（形如 自动秘境 / 自动秘境-3）")
+    enabled: bool = Field(True, description="是否启用")
+
+
+class BetterGIFarmingOneDragonSettingsIn(BaseModel):
+    """BetterGI 一条龙设置项写入请求"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="所属账号ID")
+    configName: str = Field(..., description="一条龙配置名")
+    groupName: str = Field(
+        default="",
+        description="右栏当前编辑的内置任务组名（战斗4项 Plan 路由用；空或非战斗组时不做 Plan 路由）",
+    )
+    settings: Dict[str, Any] = Field(
+        default_factory=dict, description="要覆盖写入的设置项（camelCase 键）"
+    )
+
+
+class BetterGIFarmingSharedFieldsIn(BaseModel):
+    """托管级共享配置字段写入请求（shared 来源账号页用）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="发起保存的账号ID（必须处于 shared 来源）")
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="要覆盖写入的共享字段（只接受 Groups/CustomGroups/Teams/Queue/Plan 等白名单键）",
+    )
+
+
+class BetterGIFarmingFlowsIn(BaseModel):
+    """三流程配置保存请求。flows 为 version=2 的规范化结构。"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="所属账号ID")
+    flows: Dict[str, Any] = Field(..., description="活动/日常/自由三流程配置")
+
+
+class BetterGIFarmingCopyTaskConfigIn(BaseModel):
+    """任务配置复制请求（shared ⇄ independent，方向由账号当前来源决定）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="所属账号ID")
+
+
+class BetterGIFarmingCopyTaskConfigOut(OutBase):
+    """任务配置复制结果"""
+
+    source: str = Field("", description="源来源（shared / independent）")
+    target: str = Field("", description="目标来源（shared / independent）")
+    fields: int = Field(0, description="复制的任务字段数")
+    files: int = Field(0, description="复制的副本文件数")
+
+
+class BetterGIFarmingBossClaimCountOut(OutBase):
+    """首领讨伐「成功领奖次数限制」：当前累计/上限"""
+
+    count: int = Field(0, description="当前已累计成功领奖次数")
+    limit: int = Field(0, description="累计成功领奖上限（0=不限）")
+
+
+class BetterGIFarmingBossClaimCountResetIn(BaseModel):
+    """清空某首领实例的累计成功领奖次数"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="所属账号ID")
+    groupName: str = Field(
+        ..., description="右栏当前实例名（形如 自动首领讨伐 / 自动首领讨伐-3）"
+    )
+
+
+class BetterGIFarmingGlobalDomainSettingsOut(OutBase):
+    """BetterGI 全局 config.json 的「秘境刷取配置」段（autoDomainConfig/autoArtifactSalvageConfig）"""
+
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "秘境刷取配置键值（camelCase 扁平键：specifyResinUse/originalResinUseCount/"
+            "condensedResinUseCount/transientResinUseCount/fragileResinUseCount/"
+            "autoArtifactSalvage/maxArtifactStar/rewardRecognitionEnabled）"
+        ),
+    )
+
+
+class BetterGIFarmingGlobalDomainSettingsIn(BaseModel):
+    """BetterGI 秘境刷取配置写入请求（per-user 副本；userId 为空时原生来源 BGI 全局 config.json）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: Optional[str] = Field(
+        default="", description="所属账号ID（空=写 BGI 全局实配）"
+    )
+    groupName: str = Field(
+        default="",
+        description="右栏当前编辑的实例组名（形如 自动秘境-3；战斗4项按此做逐实例 Plan 路由，空则回落到基名）",
+    )
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="要覆盖写入的秘境刷取配置键值（camelCase 扁平键）",
+    )
+
+
+class BetterGIFarmingGlobalStygianSettingsOut(OutBase):
+    """BetterGI 全局 config.json 的「自动幽境危战」段（autoStygianOnslaughtConfig）"""
+
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "幽境危战设置键值（camelCase 扁平键：bossNum/fightTeamName/strategyName/"
+            "specifyResinUse/originalResinUseCount/condensedResinUseCount/"
+            "transientResinUseCount/fragileResinUseCount/autoArtifactSalvage）"
+        ),
+    )
+
+
+class BetterGIFarmingGlobalStygianSettingsIn(BaseModel):
+    """BetterGI 幽境危战设置写入请求（per-user 副本；userId 为空时原生来源 BGI 全局 config.json）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: Optional[str] = Field(
+        default="", description="所属账号ID（空=写 BGI 全局实配）"
+    )
+    groupName: str = Field(
+        default="",
+        description="右栏当前编辑的实例组名（形如 自动幽境危战-3；战斗4项按此做逐实例 Plan 路由，空则回落到基名）",
+    )
+    settings: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="要覆盖写入的幽境危战设置键值（camelCase 扁平键）",
+    )
+
+
+class BetterGIFarmingDomainCatalogItem(BaseModel):
+    """BetterGI 每周秘境可选秘境目录项（来源：官方 tp.json，唯一数据源）"""
+
+    name: str = Field(
+        ..., description="秘境名称（与 BGI 传送点/每周秘境 DomainName 一致）"
+    )
+    region: str = Field(default="", description="所在地区")
+    category: str = Field(
+        default="",
+        description="tp.json 的 domain type（BlessDomain/ForgeryDomain/MasteryDomain）",
+    )
+    rewards: List[str] = Field(
+        default_factory=list,
+        description="三档奖励物品名（顺序即 BGI 领奖序号 1/2/3；圣遗物秘境为套装两件）",
+    )
+
+
+class BetterGIFarmingDomainCatalogOut(OutBase):
+    """BetterGI 每周秘境秘境候选 + 每秘境三档奖励物"""
+
+    data: List[BetterGIFarmingDomainCatalogItem] = Field(
+        default_factory=list, description="秘境目录列表"
+    )
+    source: Optional[str] = Field(
+        default=None, description="数据来源文件绝对路径（缺省为空）"
+    )
+
+
+class BetterGIFarmingAutoBossCatalogItem(BaseModel):
+    """自动首领讨伐的可选首领（来源：BetterGI 原生首领路线清单，旧版回退路径资产）"""
+
+    name: str = Field(
+        ...,
+        description="首领名（即 BGI AutoBossName 取值，与原生路线清单的 name 一致）",
+    )
+    region: str = Field(default="", description="所在地区；未收录时为「未归类」")
+
+
+class BetterGIFarmingAutoBossCatalogOut(OutBase):
+    """BetterGI 自动首领讨伐首领候选"""
+
+    data: List[BetterGIFarmingAutoBossCatalogItem] = Field(
+        default_factory=list, description="首领候选列表（按地区分组顺序）"
+    )
+    source: Optional[str] = Field(
+        default=None,
+        description="来源清单或回退路径目录的绝对路径（无可用原生数据、回落到内置清单时为空）",
+    )
+
+
+class BetterGIFarmingScriptGroupDetailOut(OutBase):
+    """BetterGI 配置组 json 详情（per-user 副本 → BGI 实配）"""
+
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="配置组 json 内容（含 name/index/config/projects，projects 为执行顺序）",
+    )
+
+
+class BetterGIFarmingScriptGroupSaveIn(BaseModel):
+    """BetterGI 配置组 json 写入请求（保存到 per-user 副本，不触碰 BGI 同名实配）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="所属账号ID")
+    name: str = Field(..., description="配置组名（文件名）")
+    data: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="要保存的完整配置组 json（projects 数组为新顺序与各项目设置）",
+    )
+
+
+class BetterGIFarmingScriptGroupCreateBlankIn(BaseModel):
+    """新建空自定义配置组请求。"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str = Field(..., description="所属账号ID")
+    name: str = Field(
+        default="新建配置组",
+        description="期望的配置组名称；被占用时后端递增末尾数字",
+    )
+
+
+class BetterGIFarmingScriptGroupCreateBlankOut(OutBase):
+    """新建空自定义配置组结果。"""
+
+    data: Dict[str, Any] = Field(
+        default_factory=dict, description="实际创建的配置组信息（含 name）"
+    )
+
+
+class BetterGIFarmingScriptSettingsUiOut(OutBase):
+    """BetterGI 某 JsScript 脚本目录 settings.json 的 UI 定义（双击项目设置弹窗渲染用）"""
+
+    data: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="settings.json UI 定义数组（name/type/label/options/default）",
+    )
+
+
+class BetterGIFarmingScriptReadmeOut(OutBase):
+    """BetterGI 某 JsScript 脚本目录的 README 内容（双击弹窗「脚本说明」标签展示用）"""
+
+    data: str = Field(default="", description="README 纯文本内容（缺失时为空字符串）")
+
+
+class BetterGIFarmingPathingNode(BaseModel):
+    """BetterGI AutoPathing 目录树节点"""
+
+    name: str = Field(..., description="目录名")
+    dirs: List["BetterGIFarmingPathingNode"] = Field(
+        default_factory=list, description="子目录"
+    )
+    files: List[str] = Field(
+        default_factory=list, description="该目录下路径文件名(不含 .json)"
+    )
+
+
+class BetterGIFarmingPathingTreeOut(OutBase):
+    """BetterGI 地图追踪目录树（{RootPath}/User/AutoPathing 的递归结构）"""
+
+    root: Optional[str] = Field(default=None, description="AutoPathing 绝对目录")
+    dirs: List[BetterGIFarmingPathingNode] = Field(
+        default_factory=list, description="顶层目录树"
+    )
+
+
+class BetterGIFarmingScriptDirsOut(OutBase):
+    """BetterGI 常用目录与可执行文件绝对路径"""
+
+    repoDir: Optional[str] = Field(default=None, description="脚本仓库检出目录")
+    jsScriptDir: Optional[str] = Field(default=None, description="JS 脚本目录")
+    autoPathingDir: Optional[str] = Field(default=None, description="地图追踪任务目录")
+    oneDragonDir: Optional[str] = Field(default=None, description="一条龙配置目录")
+    scriptGroupDir: Optional[str] = Field(default=None, description="配置组目录")
+    keyMouseScriptDir: Optional[str] = Field(
+        default=None, description="键鼠脚本（录制）目录"
+    )
+    autoFightDir: Optional[str] = Field(
+        default=None,
+        description="自动战斗策略目录（User/AutoFight，*.txt / *.json 各算一份策略）",
+    )
+    exePath: Optional[str] = Field(default=None, description="BetterGI 主程序路径")
+
+
+class BetterGIFarmingGameInfoOut(OutBase):
+    """BetterGI 游戏客户端信息（账号页透传展示）"""
+
+    installPath: Optional[str] = Field(
+        default=None, description="生效游戏路径（账号级优先，否则 BGI 全局配置）"
+    )
+    globalPath: Optional[str] = Field(
+        default=None, description="BetterGI 全局配置的游戏路径原值"
+    )
+    channel: Optional[Literal["官服", "B服", "国际服"]] = Field(
+        default=None, description="识别到的客户端渠道，无法识别为 null"
+    )
+    source: Optional[Literal["用户", "全局"]] = Field(
+        default=None, description="生效路径来源"
+    )
+
+
+BetterGIFarmingOpenTarget = Literal[
+    "repo",
+    "jsScript",
+    "autoPathing",
+    "oneDragon",
+    "scriptGroup",
+    "keyMouseScript",
+    "autoFight",
+    "exe",
+]
+
+
+class BetterGIFarmingOpenPathIn(BaseModel):
+    """打开 BetterGI 目录 / 启动主程序（只传固定键，不传路径）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    key: BetterGIFarmingOpenTarget = Field(..., description="目标键（固定枚举）")
+
+
+router = APIRouter()
+logger = get_logger("托管管理 API")
+
+
+@router.get(
+    "/bettergi/strategies",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 自动战斗策略选项",
+    response_model=ComboBoxOut,
+    status_code=200,
+    operation_id="get_bettergi_strategies_api_api_scripts_bettergi_strategies_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_strategies_api(scriptId: str) -> ComboBoxOut:
+    """返回 BetterGI 可用自动战斗策略：内置「根据队伍自动选择」+ ``{RootPath}/User/AutoFight/*.txt``、``*.json`` 文件名。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        names = bettergi_api.list_strategies(scriptId)
+        data = [ComboBoxItem(label=n, value=n) for n in names]
+        return ComboBoxOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个自动战斗策略选项",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_strategies_api失败: {type(e).__name__}: {e}"
+        )
+        return ComboBoxOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+        )
+
+
+@router.get(
+    "/bettergi/one-dragon/custom-groups",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 一条龙自定义配置组",
+    response_model=BetterGIFarmingCustomGroupsOut,
+    status_code=200,
+    operation_id="get_bettergi_custom_groups_api_api_scripts_bettergi_one_dragon_custom_groups_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_custom_groups_api(
+    scriptId: str, userId: str = "", configName: str = "", useMasConfig: bool = False
+) -> BetterGIFarmingCustomGroupsOut:
+    """返回指定一条龙配置里的自定义配置组（非内置 8 组）及其启用状态，供前端表格自动加载。
+
+    ``useMasConfig=True``（独立配置）时以 per-user 副本为权威源（固定「MAS独立配置」
+    槽位名，副本缺失按内置模板），返回该账号将写入槽位的自定义组；``userId`` 必填。
+    否则（非独立模式用 BGI 原生配置）读取 BGI ``{configName}`` 实配的自定义组。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        items = bettergi_api.list_custom_groups(
+            scriptId,
+            user_id=userId,
+            config_name=configName,
+            use_mas_config=useMasConfig,
+        )
+        data = [BetterGIFarmingCustomGroupOut(**item) for item in items]
+        return BetterGIFarmingCustomGroupsOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个自定义配置组",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_custom_groups_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingCustomGroupsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+        )
+
+
+@router.get(
+    "/bettergi/one-dragon/configs",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 一条龙配置名列表",
+    response_model=ComboBoxOut,
+    status_code=200,
+    operation_id="get_bettergi_one_dragon_configs_api_api_scripts_bettergi_one_dragon_configs_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_one_dragon_configs_api(scriptId: str) -> ComboBoxOut:
+    """返回 BetterGI 可选一条龙配置名：{RootPath}/User/OneDragon/*.json 文件名（默认配置置顶）。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        names = bettergi_api.list_one_dragon_configs(scriptId)
+        data = [ComboBoxItem(label=n, value=n) for n in names]
+        return ComboBoxOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个一条龙配置",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_one_dragon_configs_api失败: {type(e).__name__}: {e}"
+        )
+        return ComboBoxOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+        )
+
+
+@router.get(
+    "/bettergi/js-scripts",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 可用自定义 JS 脚本列表",
+    response_model=ComboBoxOut,
+    status_code=200,
+    operation_id="get_bettergi_js_scripts_api_api_scripts_bettergi_js_scripts_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_js_scripts_api(scriptId: str) -> ComboBoxOut:
+    """返回 BetterGI 可执行自定义 JS 脚本候选。
+
+    ``label`` 为 ``manifest.json`` 的中文显示名（目录名常为英文，如
+    ``AAA-Artifacts-Bulk-Supply`` → 「AAA狗粮批发」）；``value`` 为脚本**目录名**
+    （BetterGI 一条龙按目录名定位任务，落库与执行都用它）。
+    供一条龙「添加配置组」弹窗作为候选（贴 JS 标签）选择。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        items = bettergi_api.list_js_scripts(scriptId)
+        data = [ComboBoxItem(label=display, value=folder) for folder, display in items]
+        return ComboBoxOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个自定义 JS 脚本",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_js_scripts_api失败: {type(e).__name__}: {e}"
+        )
+        return ComboBoxOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+        )
+
+
+@router.get(
+    "/bettergi/key-mouse-scripts",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 可用键鼠脚本（录制）列表",
+    response_model=ComboBoxOut,
+    status_code=200,
+    operation_id="get_bettergi_key_mouse_scripts_api_api_scripts_bettergi_key_mouse_scripts_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_key_mouse_scripts_api(scriptId: str) -> ComboBoxOut:
+    """返回 BetterGI 键鼠脚本（录制）候选。
+
+    ``label`` 与 ``value`` 同为 {RootPath}/User/KeyMouseScript/*.json 的文件名（即脚本名）。
+    供一条龙「添加配置组」弹窗的「录制」标签页作为候选（贴录制标签）选择。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        names = bettergi_api.list_key_mouse_scripts(scriptId)
+        data = [ComboBoxItem(label=name, value=name) for name in names]
+        return ComboBoxOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个键鼠脚本",
+            data=data,
+        )
+    except Exception as e:
+        return ComboBoxOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+        )
+
+
+@router.get(
+    "/bettergi/script-groups",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 可用配置组列表",
+    response_model=ComboBoxOut,
+    status_code=200,
+    operation_id="get_bettergi_script_groups_api_api_scripts_bettergi_script_groups_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_script_groups_api(
+    scriptId: str, userId: str = ""
+) -> ComboBoxOut:
+    """返回 BetterGI 配置组候选：BGI ``User/ScriptGroup/*.json`` 文件名；带 userId 时并集该账号 per-user 副本名。
+
+    BetterGI 的「配置组」（GUI 中可加入一条龙的自定义任务组）以独立 json 保存于
+    ``User/ScriptGroup``，文件名（不含 ``.json``）即组名，与一条龙 TaskDefinitions
+    的引用名一致。每次调用实时扫描，供「添加配置组」弹窗「配置组」标签页展示。
+
+    ``userId`` 非空时把该账号的 per-user ScriptGroup 副本名一并并入（副本是 MAS
+    独立配置的权威内容源，复制自 JS/路径等来源的新组也只存在于副本目录，需要能被
+    识别/展示为配置组）。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        names = bettergi_api.list_script_groups(scriptId, userId)
+        data = [ComboBoxItem(label=name, value=name) for name in names]
+        return ComboBoxOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个配置组",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_script_groups_api失败: {type(e).__name__}: {e}"
+        )
+        return ComboBoxOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+        )
+
+
+@router.get(
+    "/bettergi/script-group/detail",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 配置组 json 详情（per-user 副本优先）",
+    response_model=BetterGIFarmingScriptGroupDetailOut,
+    status_code=200,
+    operation_id="get_bettergi_script_group_detail_api_api_scripts_bettergi_script_group_detail_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_script_group_detail_api(
+    scriptId: str, userId: str, name: str
+) -> BetterGIFarmingScriptGroupDetailOut:
+    """返回某账号的配置组 json（per-user 副本 → BGI 实配的种子顺序）。
+
+    右栏「配置组」标签页选中 scriptgroup 时，据此列出其 json 内 ``projects`` 的
+    每个项目；也供 JS/路径等单项目组展示（项目名=组名）。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_script_group(scriptId, userId, name=name)
+        if not data:
+            return BetterGIFarmingScriptGroupDetailOut(
+                code=404,
+                status="error",
+                message=f"配置组 {name} 不存在或内容为空",
+                data={},
+            )
+        return BetterGIFarmingScriptGroupDetailOut(
+            code=200,
+            status="success",
+            message=f"配置组 {name} 读取成功",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_script_group_detail_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingScriptGroupDetailOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.get(
+    "/bettergi/script-settings-ui",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 某 JsScript 脚本目录的 settings.json UI 定义",
+    response_model=BetterGIFarmingScriptSettingsUiOut,
+    status_code=200,
+    operation_id="get_bettergi_script_settings_ui_api_api_scripts_bettergi_script_settings_ui_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_script_settings_ui_api(
+    scriptId: str, folder: str
+) -> BetterGIFarmingScriptSettingsUiOut:
+    """返回某脚本目录（User/JsScript/{folder}/）的 settings.json UI 定义数组。
+
+    双击配置组内某项目（其 folderName 即脚本目录名）时，前端据此渲染设置弹窗表单。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        ui = bettergi_api.read_script_settings_ui(scriptId, folder)
+        return BetterGIFarmingScriptSettingsUiOut(
+            code=200,
+            status="success",
+            message=f"脚本 {folder} 共 {len(ui)} 个设置项",
+            data=ui,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_script_settings_ui_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingScriptSettingsUiOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+        )
+
+
+@router.get(
+    "/bettergi/script-readme",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 某 JsScript 脚本目录的 README 内容",
+    response_model=BetterGIFarmingScriptReadmeOut,
+    status_code=200,
+    operation_id="get_bettergi_script_readme_api_api_scripts_bettergi_script_readme_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_script_readme_api(
+    scriptId: str, folder: str
+) -> BetterGIFarmingScriptReadmeOut:
+    """返回某脚本目录（User/JsScript/{folder}/）的 README 纯文本。
+
+    双击配置组内某项目设置弹窗的「脚本说明」标签页展示。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        text = bettergi_api.read_script_readme(scriptId, folder)
+        return BetterGIFarmingScriptReadmeOut(
+            code=200,
+            status="success",
+            message="已读取脚本说明" if text else "该脚本无说明文件",
+            data=text,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_script_readme_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingScriptReadmeOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data="",
+        )
+
+
+@router.get(
+    "/bettergi/dirs",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 常用目录（脚本仓库 / JsScript / AutoPathing）",
+    response_model=BetterGIFarmingScriptDirsOut,
+    status_code=200,
+)
+async def get_bettergi_script_dirs_api(scriptId: str) -> BetterGIFarmingScriptDirsOut:
+    """返回 BetterGI 三个常用目录的绝对路径，供「添加配置组」弹窗的打开目录按钮使用。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        dirs = bettergi_api.resolve_script_dirs(scriptId)
+        return BetterGIFarmingScriptDirsOut(
+            code=200,
+            status="success",
+            message="目录解析成功",
+            repoDir=dirs.get("repo"),
+            jsScriptDir=dirs.get("jsScript"),
+            autoPathingDir=dirs.get("autoPathing"),
+            oneDragonDir=dirs.get("oneDragon"),
+            scriptGroupDir=dirs.get("scriptGroup"),
+            keyMouseScriptDir=dirs.get("keyMouseScript"),
+            autoFightDir=dirs.get("autoFight"),
+            exePath=dirs.get("exe"),
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_script_dirs_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingScriptDirsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            repoDir=None,
+            jsScriptDir=None,
+            autoPathingDir=None,
+            oneDragonDir=None,
+            scriptGroupDir=None,
+            keyMouseScriptDir=None,
+            autoFightDir=None,
+            exePath=None,
+        )
+
+
+@router.post(
+    "/bettergi/open-path",
+    tags=["BetterGIFarming"],
+    summary="在资源管理器中打开 BetterGI 目录，或启动 BetterGI 主程序",
+    response_model=OutBase,
+    status_code=200,
+)
+async def open_bettergi_path_api(req: BetterGIFarmingOpenPathIn = Body(...)) -> OutBase:
+    """按固定键打开 BetterGI 常用目录，或启动 BetterGI 本体。
+
+    刻意让调用方只能传 ``key``：目标一律由后端按该托管的 ``RootPath`` 现算，前端无法
+    让宿主打开自己指定的路径或程序。``exe`` 对应「打开 BetterGI」——其 GUI 内含
+    调度器/一条龙入口。
+
+    不声明 ``x-auto-mas-mcp``：这是会在桌面弹出窗口 / 启动程序的本地副作用操作，
+    不开放给 MCP 工具面。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        target = bettergi_api.open_script_path(req.scriptId, req.key)
+        return OutBase(code=200, status="success", message=f"已打开 {target}")
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"open_bettergi_path_api失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.get(
+    "/bettergi/auto-pathing-tree",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 地图追踪目录树",
+    response_model=BetterGIFarmingPathingTreeOut,
+    status_code=200,
+    operation_id="get_bettergi_auto_pathing_tree_api_api_scripts_bettergi_auto_pathing_tree_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_auto_pathing_tree_api(scriptId: str) -> BetterGIFarmingPathingTreeOut:
+    """返回 BetterGI 地图追踪目录树：{RootPath}/User/AutoPathing 的递归结构。
+
+    节点：``{name, dirs, files}``，``files`` 为路径文件名（不含 ``.json``、含相对目录前缀），
+    全局唯一。供「添加配置组」弹窗「地图追踪」标签页左树右表浏览。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        root_dir, tree = bettergi_api.read_auto_pathing_tree(scriptId)
+        return BetterGIFarmingPathingTreeOut(
+            code=200,
+            status="success",
+            message="地图追踪目录树加载成功",
+            root=root_dir,
+            dirs=[BetterGIFarmingPathingNode(**node) for node in tree],
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_auto_pathing_tree_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingPathingTreeOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            root=None,
+            dirs=[],
+        )
+
+
+@router.get(
+    "/bettergi/one-dragon/settings",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 一条龙设置项（右栏按任务分组展示）",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="get_bettergi_one_dragon_settings_api_api_scripts_bettergi_one_dragon_settings_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_one_dragon_settings_api(
+    scriptId: str, userId: str, configName: str = "", groupName: str = ""
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """返回某账号一条龙配置的设置项（per-user 副本 → BGI 实配 → 内置模板的种子顺序）。
+
+    供右栏按任务分组渲染并回显该任务在 BGI 一条龙里的可设置字段。
+    ``groupName`` 为右栏当前编辑的内置组名，战斗 4 项 Plan 回显按其查映射，
+    缺省/不匹配时跳过 Plan 回显。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_one_dragon_settings(
+            scriptId, userId, config_name=configName, group_name=groupName
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 项一条龙设置",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_one_dragon_settings_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/one-dragon/settings",
+    tags=["BetterGIFarming"],
+    summary="保存 BetterGI 一条龙设置项到 per-user 副本",
+    response_model=OutBase,
+    status_code=200,
+    operation_id="save_bettergi_one_dragon_settings_api_api_scripts_bettergi_one_dragon_settings_post",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def save_bettergi_one_dragon_settings_api(
+    req: BetterGIFarmingOneDragonSettingsIn = Body(...),
+) -> OutBase:
+    """把右栏编辑的设置项写回该账号一条龙配置副本（不触碰 BGI 同名实配）。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        await bettergi_api.save_one_dragon_settings(
+            req.scriptId,
+            req.userId,
+            config_name=req.configName,
+            group_name=req.groupName,
+            settings=req.settings,
+        )
+        return OutBase(
+            code=200,
+            status="success",
+            message=f"已保存 {len(req.settings)} 项一条龙设置",
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_one_dragon_settings_api失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.get(
+    "/bettergi/autofight/defaults",
+    tags=["BetterGIFarming"],
+    summary="获取四个内置战斗专项共享的 AutoFight 高级默认值",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="get_bettergi_autofight_defaults_api",
+)
+async def get_bettergi_autofight_defaults_api(
+    scriptId: str, userId: str
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """按账号来源读取共享默认：shared 取托管字段，其余取账号 OneDragon 字段。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_autofight_defaults(scriptId, userId)
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="共享 AutoFight 高级默认值读取成功",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_autofight_defaults_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {e}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/autofight/defaults",
+    tags=["BetterGIFarming"],
+    summary="保存共享 AutoFight 高级默认值",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="save_bettergi_autofight_defaults_api",
+)
+async def save_bettergi_autofight_defaults_api(
+    req: BetterGIFarmingAutoFightDefaultsIn = Body(...),
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """只保存适配层共享默认，不直接修改 BGI 原生配置；运行前才临时物化。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = await bettergi_api.save_autofight_defaults(
+            req.scriptId, req.userId, req.settings
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="共享 AutoFight 高级默认值已保存",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_autofight_defaults_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {e}",
+            data={},
+        )
+
+
+@router.get(
+    "/bettergi/advanced-strategies/prepared",
+    tags=["BetterGIFarming"],
+    summary="获取迁移后的完整默认高级策略基线（仅编辑草稿）",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="get_bettergi_advanced_strategies_prepared_api",
+)
+async def get_bettergi_advanced_strategies_prepared_api(
+    scriptId: str, userId: str
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """读取原生快照并把旧策略换算为 schema=2；不直接写用户配置。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.prepare_advanced_strategies(scriptId, userId)
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="已从 BetterGI 原生配置准备高级策略基线",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_advanced_strategies_prepared_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {e}",
+            data={},
+        )
+
+
+@router.get(
+    "/bettergi/script-group/autofight",
+    tags=["BetterGIFarming"],
+    summary="获取自定义配置组的组级 AutoFight 高级设置",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="get_bettergi_script_group_autofight_api",
+)
+async def get_bettergi_script_group_autofight_api(
+    scriptId: str, userId: str, name: str, sourceName: str | None = None
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """读取组级 pathingConfig.autoFightConfig；缺失时返回该组类型的默认值。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_script_group_autofight(
+            scriptId, userId, name=name, source_name=sourceName
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="配置组 AutoFight 高级设置读取成功",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_script_group_autofight_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {e}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/script-group/autofight",
+    tags=["BetterGIFarming"],
+    summary="保存自定义配置组的组级 AutoFight 高级设置",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="save_bettergi_script_group_autofight_api",
+)
+async def save_bettergi_script_group_autofight_api(
+    req: BetterGIFarmingScriptGroupAutoFightIn = Body(...),
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """把组级设置合并写回 owner 的 ScriptGroup 副本，保留项目与其他原生字段。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.save_script_group_autofight(
+            req.scriptId,
+            req.userId,
+            name=req.name,
+            settings=req.settings,
+            source_name=req.sourceName,
+            expected_owner=req.owner,
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="配置组 AutoFight 高级设置已保存",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_script_group_autofight_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {e}",
+            data={},
+        )
+
+
+@router.get(
+    "/bettergi/script-group/walking",
+    tags=["BetterGIFarming"],
+    summary="获取自定义配置组的地图追踪行走设置",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="get_bettergi_script_group_walking_api",
+)
+async def get_bettergi_script_group_walking_api(
+    scriptId: str, userId: str, name: str, sourceName: str | None = None
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """读取原生 pathingConfig 行走视图；不因读取合成或写入 owner 副本。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_script_group_walking(
+            scriptId, userId, name=name, source_name=sourceName
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="配置组地图追踪行走设置读取成功",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_script_group_walking_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {e}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/script-group/walking",
+    tags=["BetterGIFarming"],
+    summary="保存自定义配置组的地图追踪行走设置",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    operation_id="save_bettergi_script_group_walking_api",
+)
+async def save_bettergi_script_group_walking_api(
+    req: BetterGIFarmingScriptGroupWalkingIn = Body(...),
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """严格校验并原子合并到 owner ScriptGroup 副本，保留未知原生字段。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.save_script_group_walking(
+            req.scriptId,
+            req.userId,
+            name=req.name,
+            settings=req.settings,
+            source_name=req.sourceName,
+            expected_revision=req.revision,
+            expected_owner=req.owner,
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="配置组地图追踪行走设置已保存",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_script_group_walking_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {e}",
+            data={},
+        )
+
+
+@router.get(
+    "/bettergi/one-dragon/shared-fields",
+    tags=["BetterGIFarming"],
+    summary="读取托管级共享配置字段（shared 来源账号页投影用）",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_shared_fields_api(
+    scriptId: str, userId: str
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """返回托管 ``Shared`` 段的任务字段（含播种标记）。
+
+    仅 ``info.mode = shared`` 的账号可读；账号页据此把任务区渲染成共享配置，
+    避免读到该账号自己的（切来源前遗留的）独立字段。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_shared_fields(scriptId, userId)
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message=f"共享配置共 {len(data)} 项字段",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_shared_fields_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/one-dragon/shared-fields",
+    tags=["BetterGIFarming"],
+    summary="保存托管级共享配置字段",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def save_bettergi_shared_fields_api(
+    req: BetterGIFarmingSharedFieldsIn = Body(...),
+) -> BetterGIFarmingOneDragonSettingsOut:
+    """把账号页（shared 来源）的任务字段写入托管共享配置。
+
+    只接受共享白名单字段；写入后所有使用共享配置的账号立即生效。
+    非 shared 来源账号调用返回错误（避免把独立配置误写进共享段）。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = await bettergi_api.save_shared_fields(
+            req.scriptId, req.userId, req.settings
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message=f"已保存 {len(req.settings)} 项共享配置字段",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_shared_fields_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.get(
+    "/bettergi/flows",
+    tags=["BetterGIFarming"],
+    summary="读取三流程配置（旧队列在内存中迁移）",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_flows_api(
+    scriptId: str, userId: str
+) -> BetterGIFarmingOneDragonSettingsOut:
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="已读取三流程配置",
+            data=bettergi_api.read_flows(scriptId, userId),
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_flows_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/flows",
+    tags=["BetterGIFarming"],
+    summary="保存三流程配置",
+    response_model=BetterGIFarmingOneDragonSettingsOut,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def save_bettergi_flows_api(
+    req: BetterGIFarmingFlowsIn = Body(...),
+) -> BetterGIFarmingOneDragonSettingsOut:
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = await bettergi_api.save_flows(req.scriptId, req.userId, req.flows)
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=200,
+            status="success",
+            message="已保存三流程配置",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_flows_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingOneDragonSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/one-dragon/copy-task-config",
+    tags=["BetterGIFarming"],
+    summary="把任务配置复制到另一来源（共享 ⇄ 独立）",
+    response_model=BetterGIFarmingCopyTaskConfigOut,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def copy_bettergi_task_config_api(
+    req: BetterGIFarmingCopyTaskConfigIn = Body(...),
+) -> BetterGIFarmingCopyTaskConfigOut:
+    """按账号当前来源决定方向：shared → 独立配置、independent → 共享配置。
+
+    复制会**覆盖**目标侧的共享字段与同名副本文件（目标侧独有文件保留）；
+    复制前自动在账号池归档一份当前配置，误操作可经「配置恢复」找回。
+    原生来源没有可复制的 MAS 配置，返回 400。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = await bettergi_api.copy_task_config(req.scriptId, req.userId)
+        return BetterGIFarmingCopyTaskConfigOut(
+            code=200,
+            status="success",
+            message=(
+                f"已复制任务配置（{data.get('fields', 0)} 项字段、"
+                f"{data.get('files', 0)} 个副本文件）"
+            ),
+            **data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"copy_bettergi_task_config_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingCopyTaskConfigOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.get(
+    "/bettergi/one-dragon/boss-claim-count",
+    tags=["BetterGIFarming"],
+    summary="获取首领讨伐的累计成功领奖次数与上限",
+    response_model=BetterGIFarmingBossClaimCountOut,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_boss_claim_count_api(
+    scriptId: str, userId: str, groupName: str = ""
+) -> BetterGIFarmingBossClaimCountOut:
+    """返回某首领实例的「当前已累计成功领奖次数」与「累计上限」。
+
+    计数由 MAS 维护（执行层按日志还原），上限按实例从 Plan settings 回显；
+    原生来源（不覆写）模式下不生效，返回 0。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_boss_claim_count(
+            scriptId, userId, group_name=groupName
+        )
+        return BetterGIFarmingBossClaimCountOut(
+            code=200,
+            status="success",
+            message="累计领奖次数读取成功",
+            count=int(data.get("count", 0)),
+            limit=int(data.get("limit", 0)),
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_boss_claim_count_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingBossClaimCountOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            count=0,
+            limit=0,
+        )
+
+
+@router.post(
+    "/bettergi/one-dragon/boss-claim-count/reset",
+    tags=["BetterGIFarming"],
+    summary="清空首领讨伐某实例的累计成功领奖次数",
+    response_model=OutBase,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def reset_bettergi_boss_claim_count_api(
+    req: BetterGIFarmingBossClaimCountResetIn = Body(...),
+) -> OutBase:
+    """清空累计次数（幂等）：只改 MAS 自有状态，不触碰 BGI 配置。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        previous = await bettergi_api.reset_boss_claim_count(
+            req.scriptId, req.userId, group_name=req.groupName
+        )
+        return OutBase(
+            code=200,
+            status="success",
+            message=f"已清空累计成功领奖次数（原 {previous} 次）",
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"reset_bettergi_boss_claim_count_api失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.post(
+    "/bettergi/one-dragon/plan/step-enabled",
+    tags=["BetterGIFarming"],
+    summary="设置一条龙 Plan 某步骤的启用状态（按实例名，支持 基名-后缀）",
+    response_model=OutBase,
+    status_code=200,
+    operation_id="set_one_dragon_plan_step_enabled_api_scripts_bettergi_one_dragon_plan_step_enabled_post",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def set_one_dragon_plan_step_enabled(
+    scriptId: str = Query(...),
+    userId: str = Query(...),
+    name: str = Query(...),
+    enabled: bool = Query(True),
+) -> OutBase:
+    """按步骤名翻转 Plan 中某战斗实例的启用状态（同组多实例各自独立启停）。
+
+    步骤名由行实例 uid 决定（形如 ``自动秘境`` / ``自动秘境-3``），与前端展示用的
+    「后名」解耦，改名不会丢设置。本接口只写 Plan（不改原生副本文件），但它是前端
+    队列行的启停开关：运行时 build_combat_steps 按 step.enabled 决定是否纳入执行层，
+    且 AutoProxy 会把 Plan 中配过实例的战斗组整体从原生副本剔除——因此 enabled=false
+    的最终语义是「本次不跑」，而不是「退回原生一条龙跑」。
+
+    步骤不存在时（刚另存为/复制出来的新实例）先创建再设启用——否则开关只改前端、
+    后端无步骤可写，刷新后回退。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        await bettergi_api.set_plan_step_enabled(
+            scriptId, userId, name=name, enabled=enabled
+        )
+        return OutBase(
+            code=200,
+            status="success",
+            message=f"已更新步骤 {name} 启用={enabled}",
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"set_one_dragon_plan_step_enabled失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.post(
+    "/bettergi/one-dragon/plan/steps-enabled",
+    tags=["BetterGIFarming"],
+    summary="批量设置一条龙 Plan 步骤启用状态（整批单次写入）",
+    response_model=OutBase,
+    status_code=200,
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def set_one_dragon_plan_steps_enabled(
+    scriptId: str = Query(...),
+    userId: str = Query(...),
+    steps: List[BetterGIFarmingPlanStepIn] = Body(...),
+) -> OutBase:
+    """一次请求改多个步骤的启用状态，整批合并成**一次** Plan 写入。
+
+    批量启停（队列多选后的启用/禁用）必须走这里：逐条调用 `step-enabled` 会在中途
+    失败时留下「部分已落库」的状态，而前端只能整体回滚界面，界面与磁盘就对不上了。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        applied = await bettergi_api.set_plan_steps_enabled(
+            scriptId, userId, [(step.name, step.enabled) for step in steps]
+        )
+        return OutBase(
+            code=200,
+            status="success",
+            message=f"已更新 {applied} 个步骤",
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"set_one_dragon_plan_steps_enabled失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.get(
+    "/bettergi/global-domain/settings",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 全局 config.json 的秘境刷取配置段",
+    response_model=BetterGIFarmingGlobalDomainSettingsOut,
+    status_code=200,
+)
+async def get_bettergi_global_domain_settings_api(
+    scriptId: str, userId: str = "", groupName: str = ""
+) -> BetterGIFarmingGlobalDomainSettingsOut:
+    """返回秘境刷取配置（领奖树脂/分解圣遗物/奖励识别）。
+
+    ``userId`` 非空时以该账号 per-user 副本为权威源（副本缺失回退 BGI 全局实配），
+    使独立配置下每个账号的秘境刷取设置互不影响；``userId`` 为空（原生来源模式）读
+    BGI 全局 config.json（autoDomainConfig/autoArtifactSalvageConfig，camelCase）。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_global_domain_settings(
+            scriptId, userId, group_name=groupName
+        )
+        return BetterGIFarmingGlobalDomainSettingsOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 项秘境刷取配置",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_global_domain_settings_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingGlobalDomainSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/global-domain/settings",
+    tags=["BetterGIFarming"],
+    summary="保存 BetterGI 全局 config.json 的秘境刷取配置段",
+    response_model=OutBase,
+    status_code=200,
+)
+async def save_bettergi_global_domain_settings_api(
+    req: BetterGIFarmingGlobalDomainSettingsIn = Body(...),
+) -> OutBase:
+    """把右栏秘境刷取配置写回 per-user 副本；userId 为空（原生来源模式）写 BGI 全局 config.json。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        await bettergi_api.save_global_domain_settings(
+            req.scriptId, req.userId, group_name=req.groupName, settings=req.settings
+        )
+        return OutBase(
+            code=200,
+            status="success",
+            message=f"已保存 {len(req.settings)} 项秘境刷取配置",
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_global_domain_settings_api失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.get(
+    "/bettergi/global-stygian/settings",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 全局 config.json 的自动幽境危战设置段",
+    response_model=BetterGIFarmingGlobalStygianSettingsOut,
+    status_code=200,
+)
+async def get_bettergi_global_stygian_settings_api(
+    scriptId: str, userId: str = "", groupName: str = ""
+) -> BetterGIFarmingGlobalStygianSettingsOut:
+    """返回自动幽境危战设置（刷取战场/战斗队伍/战斗策略/次数与树脂）。
+
+    ``userId`` 非空时以该账号 per-user 副本为权威源（副本缺失回退 BGI 全局实配），
+    使独立配置下每个账号的幽境设置互不影响；``userId`` 为空（原生来源模式）读
+    BGI 全局 config.json（autoStygianOnslaughtConfig 段，camelCase）。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_global_stygian_settings(
+            scriptId, userId, group_name=groupName
+        )
+        return BetterGIFarmingGlobalStygianSettingsOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 项幽境危战设置",
+            data=data,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_global_stygian_settings_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingGlobalStygianSettingsOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/global-stygian/settings",
+    tags=["BetterGIFarming"],
+    summary="保存 BetterGI 全局 config.json 的自动幽境危战设置段",
+    response_model=OutBase,
+    status_code=200,
+)
+async def save_bettergi_global_stygian_settings_api(
+    req: BetterGIFarmingGlobalStygianSettingsIn = Body(...),
+) -> OutBase:
+    """把右栏自动幽境危战设置写回 per-user 副本；userId 为空（原生来源模式）写 BGI 全局 config.json。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        await bettergi_api.save_global_stygian_settings(
+            req.scriptId, req.userId, group_name=req.groupName, settings=req.settings
+        )
+        return OutBase(
+            code=200,
+            status="success",
+            message=f"已保存 {len(req.settings)} 项幽境危战设置",
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_global_stygian_settings_api失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.get(
+    "/bettergi/domain-catalog",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 每周秘境候选与每秘境三档奖励物",
+    response_model=BetterGIFarmingDomainCatalogOut,
+    status_code=200,
+)
+async def get_bettergi_domain_catalog_api(
+    scriptId: str,
+) -> BetterGIFarmingDomainCatalogOut:
+    """返回 BetterGI 每周秘境可选秘境目录与分档奖励物。
+
+    数据源：官方传送点 tp.json（GameTask/AutoTrackPath/Assets/tp.json）中
+    Bless/Forgery/Mastery 三类 Domain 点（含奖励物）；tp.json 缺失或为空时返回空目录。
+    供「每周秘境」表格的秘境/奖励下拉联动使用（奖励仍按 BGI 语义存 0~3 序号）。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        source, items = bettergi_api.read_domain_catalog(scriptId)
+        data = [BetterGIFarmingDomainCatalogItem(**item) for item in items]
+        return BetterGIFarmingDomainCatalogOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个秘境",
+            data=data,
+            source=source or None,
+        )
+    except Exception as e:
+        return BetterGIFarmingDomainCatalogOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+            source=None,
+        )
+
+
+@router.get(
+    "/bettergi/boss-catalog",
+    tags=["BetterGIFarming"],
+    summary="获取 BetterGI 自动首领讨伐的可选首领",
+    response_model=BetterGIFarmingAutoBossCatalogOut,
+    status_code=200,
+)
+async def get_bettergi_auto_boss_catalog_api(
+    scriptId: str,
+) -> BetterGIFarmingAutoBossCatalogOut:
+    """返回自动首领讨伐的可选首领（名 + 地区）。
+
+    数据源：优先读取 BetterGI 原生路线清单 ``GameTask/AutoBoss/Assets/AutoBossRoutes.json``
+    的 ``bosses[].name/country``；旧版回退 ``Pathing`` 路径资产。新增首领无需改前端即可
+    选到并沿用原生地区；原生数据缺失时回落内置清单，保证候选不为空。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        source, items = bettergi_api.read_auto_boss_catalog(scriptId)
+        data = [BetterGIFarmingAutoBossCatalogItem(**item) for item in items]
+        return BetterGIFarmingAutoBossCatalogOut(
+            code=200,
+            status="success",
+            message=f"共 {len(data)} 个首领",
+            data=data,
+            source=source or None,
+        )
+    except Exception as e:
+        return BetterGIFarmingAutoBossCatalogOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data=[],
+            source=None,
+        )
+
+
+@router.post(
+    "/bettergi/script-group/create-blank",
+    tags=["BetterGIFarming"],
+    summary="新建空白的账号自定义配置组",
+    response_model=BetterGIFarmingScriptGroupCreateBlankOut,
+    status_code=200,
+    operation_id="create_bettergi_blank_script_group_api",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def create_bettergi_blank_script_group_api(
+    req: BetterGIFarmingScriptGroupCreateBlankIn = Body(...),
+) -> BetterGIFarmingScriptGroupCreateBlankOut:
+    """在账号副本目录创建 projects 为空的自定义配置组，自动避让已有名称。"""
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        result = bettergi_api.create_blank_script_group(
+            req.scriptId, req.userId, name=req.name
+        )
+        return BetterGIFarmingScriptGroupCreateBlankOut(
+            code=200,
+            status="success",
+            message=f"已新建空白自定义配置组 {result['name']}",
+            data=result,
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"create_bettergi_blank_script_group_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingScriptGroupCreateBlankOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+            data={},
+        )
+
+
+@router.post(
+    "/bettergi/script-group/save",
+    tags=["BetterGIFarming"],
+    summary="保存 BetterGI 配置组 json 到 per-user 副本",
+    response_model=OutBase,
+    status_code=200,
+    operation_id="save_bettergi_script_group_api_api_scripts_bettergi_script_group_save_post",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def save_bettergi_script_group_api(
+    req: BetterGIFarmingScriptGroupSaveIn = Body(...),
+) -> OutBase:
+    """把右栏编辑后的配置组 json（项目顺序 + 各项目 jsScriptSettingsObject）写回
+    该账号的 per-user 副本（``data/{script}/{user}/ScriptGroup/{name}.json``）。
+
+    「路径」类引用（名字含 ``/``）不能作文件名，落盘到 ``per_user_copy_name`` 的确定性别名
+    （右栏把路径项加成多项目配置组后需要载体）。不触碰 BetterGI 全局
+    ``User/ScriptGroup/{name}.json`` 同名实配。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        out, project_count = bettergi_api.save_script_group(
+            req.scriptId, req.userId, name=req.name, data=req.data
+        )
+        if out is None:
+            # 名为空等无可写内容的情况：按成功返回，不把「配置组名非法」弹给用户
+            return OutBase(
+                code=200,
+                status="success",
+                message=f"{req.name} 无需保存副本",
+            )
+        return OutBase(
+            code=200,
+            status="success",
+            message=f"已保存配置组 {req.name}（共 {project_count} 个项目）到账号配置",
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"save_bettergi_script_group_api失败: {type(e).__name__}: {e}"
+        )
+        return OutBase(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+@router.get(
+    "/bettergi/game-info",
+    tags=["BetterGIFarming"],
+    summary="获取游戏客户端信息（路径 + 渠道，账号页透传展示）",
+    response_model=BetterGIFarmingGameInfoOut,
+    status_code=200,
+    operation_id="get_bettergi_game_info_api_api_scripts_bettergi_game_info_get",
+    openapi_extra={"x-auto-mas-mcp": True},
+)
+async def get_bettergi_game_info_api(
+    scriptId: str, detectPath: str = ""
+) -> BetterGIFarmingGameInfoOut:
+    """读取 BetterGI 配置的游戏路径并识别客户端渠道（官服/B服/国际服）。
+
+    ``detectPath`` 非空时对该路径做渠道识别（用户自填路径的即时标注），
+    为空时返回生效路径（账号级优先，否则 BGI 全局配置）及其渠道。
+    """
+
+    try:
+        from bettergi_farming_adapter import api_service as bettergi_api
+
+        data = bettergi_api.read_game_info(scriptId, detectPath)
+        return BetterGIFarmingGameInfoOut(
+            code=200,
+            status="success",
+            message="操作成功",
+            installPath=data["installPath"],
+            globalPath=data["globalPath"],
+            channel=data["channel"],
+            source=data["source"],
+        )
+    except Exception as e:
+        logger.opt(exception=True).warning(
+            f"get_bettergi_game_info_api失败: {type(e).__name__}: {e}"
+        )
+        return BetterGIFarmingGameInfoOut(
+            code=400
+            if isinstance(e, (ValueError, KeyError, TypeError, RuntimeError))
+            else 500,
+            status="error",
+            message=f"{type(e).__name__}: {str(e)}",
+        )
+
+
+panel_router = APIRouter(prefix="/editor", include_in_schema=False)
+
+
+def _editor_account(script_id: UUID, user_id: UUID):
+    from .api_service import _bettergi_script_config
+
+    try:
+        script = _bettergi_script_config(str(script_id))
+        user = script.users[user_id]
+    except (KeyError, TypeError) as error:
+        raise HTTPException(404, "BetterGI 账号不存在") from error
+    return script, user
+
+
+@panel_router.get("/user/{script_id}/{user_id}")
+async def get_editor_context(script_id: UUID, user_id: UUID):
+    from .tools import config_source
+
+    script, user = _editor_account(script_id, user_id)
+    # 存量/手工改过的配置（加载时不触发来源钩子）以 shared 打开时先补一次播种
+    await config_source.ensure_shared_seed(script, user)
+    path = client_executable_path(user)
+    shared = (
+        config_source.shared_field_payload(script.shared)
+        if config_source.is_shared(user)
+        else None
+    )
+    return {
+        "base": user.info.mode,
+        "owner": config_source.config_owner(script, user),
+        "shared": shared,
+        # 使用共享配置的账号数（含当前账号）：横幅据此提示改动影响范围
+        "sharedAccounts": sum(
+            1 for item in script.users.values() if config_source.is_shared(item)
+        ),
+        "rootConfigured": script.info.root_path is not None,
+        "gamePath": str(path) if path is not None else "",
+        "plan": config_source.task_fields(script, user).plan,
+    }
+
+
+@panel_router.post("/user/{script_id}/{user_id}/update")
+async def start_game_update(script_id: UUID, user_id: UUID):
+    from auto_mas_core import TaskMode
+    from auto_mas_core.host.core import TaskManager
+
+    _editor_account(script_id, user_id)
+    try:
+        task_id = await TaskManager.start(
+            TaskMode.SCRIPT_CONFIG,
+            {
+                0: {
+                    "uid": str(script_id),
+                    "children": {0: {"uid": str(user_id)}},
+                    "params": {"operation": "update_game"},
+                }
+            },
+        )
+    except (ValueError, RuntimeError) as error:
+        raise HTTPException(409, str(error)) from error
+    return {"taskId": str(task_id)}
+
+
+def _game_update_snapshot(script_id: UUID, user_id: UUID, task_id: UUID):
+    from auto_mas_core.host.core import TaskManager
+
+    _editor_account(script_id, user_id)
+    tree = TaskManager.get_task(task_id)
+    if tree is not None:
+        for script in tree["scripts"]["data"].values():
+            if script["info"]["script_id"] == str(script_id) and any(
+                user["info"]["user_id"] == str(user_id)
+                for user in script["users"]["data"].values()
+            ):
+                return {
+                    "status": tree["info"]["status"],
+                    "detail": tree["info"]["result"],
+                    "log": script["current"]["log"][-200_000:],
+                }
+    raise HTTPException(404, "BetterGI 更新任务不存在")
+
+
+@panel_router.get("/user/{script_id}/{user_id}/update/{task_id}")
+async def get_game_update(script_id: UUID, user_id: UUID, task_id: UUID):
+    return _game_update_snapshot(script_id, user_id, task_id)
+
+
+@panel_router.post("/user/{script_id}/{user_id}/update/{task_id}/stop")
+async def stop_game_update(script_id: UUID, user_id: UUID, task_id: UUID):
+    from auto_mas_core.host.core import TaskManager
+
+    snapshot = _game_update_snapshot(script_id, user_id, task_id)
+    if snapshot["status"] in ("pending", "running"):
+        await TaskManager.stop(task_id)
+    return _game_update_snapshot(script_id, user_id, task_id)

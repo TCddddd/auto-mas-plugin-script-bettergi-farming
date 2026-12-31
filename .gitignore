@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+/debug/
+/frontend/node_modules/
+
+# 本地预览产物与截图（frontend/preview 生成的静态站）
+/temp/

@@ -1,0 +1,4628 @@
+#   AUTO-MAS: A Multi-Script, Multi-Config Management and Automation Software
+#   Copyright © 2025-2026 AUTO-MAS Team
+#
+#   This file is part of AUTO-MAS.
+#
+#   AUTO-MAS is free software: you can redistribute it and/or modify
+#   it under the terms of the GNU Affero General Public License as
+#   published by the Free Software Foundation, either version 3 of
+#   the License, or (at your option) any later version.
+#
+#   AUTO-MAS is distributed in the hope that it will be useful,
+#   but WITHOUT ANY WARRANTY; without even the implied warranty
+#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+#   the GNU Affero General Public License for more details.
+#
+#   You should have received a copy of the GNU Affero General Public License
+#   along with AUTO-MAS. If not, see <https://www.gnu.org/licenses/>.
+import asyncio
+import copy
+import re
+import time
+import uuid
+from collections.abc import Callable
+from contextlib import suppress
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from auto_mas_core import AutoProxyWorker
+from auto_mas_core.host.core import Notify, Publisher
+from auto_mas_core.host.core_history import aggregate_data
+from auto_mas_core.host.models_notification import LocalNotice
+from auto_mas_core.host.models_schema import (
+    HistoryAggregationItem,
+    HistorySnapshotStatistic,
+    HistoryWrite,
+    WSTaskNoticeData,
+)
+from auto_mas_core.host.models_task import LogRecord
+from auto_mas_core.host.services import execute_script_task
+from auto_mas_core.host.task_client import ClientProcess, client_executable_path
+from auto_mas_core.host.task_proxy_helpers import (
+    CONFIG_BASE_NATIVE,
+    find_pids_by_name,
+    push_dispatch_log,
+    read_config_base,
+)
+from auto_mas_core.host.task_run_flow import begin_attempt, point
+from auto_mas_core.host.utils import (
+    IS_ELEVATED,
+    UTC4,
+    LogMonitor,
+    ProcessInfo,
+    ProcessManager,
+    get_logger,
+    process,
+)
+from auto_mas_core.host.utils_common_process_runner import (
+    kill_windows_process_tree_by_image,
+)
+
+import bettergi_farming_adapter.report as _format_bettergi
+
+from .constants import _BGI_BUILTIN_ONE_DRAGON_GROUPS
+from .history import FailureReplay, save_history
+from .tools import (
+    account_switch,
+    account_switch_native,
+    archive_mas_runtime_backup,
+    autofight,
+    boss_claim,
+    config_source,
+    flow_runner,
+    flow_runtime,
+    game_info,
+    one_dragon,
+    one_dragon_bridge,
+    read_overlay_values,
+    team_resolver,
+)
+from .tools import (
+    flows as flow_model,
+)
+from .tools.drop_statistics import parse_drop_events, parse_drop_lines
+from .tools.error_screenshots import (
+    ErrorScreenshot,
+    ErrorScreenshotCollector,
+    scan_error_signals,
+)
+from .tools.game_update import ensure_game_updated, task_stopped
+from .tools.one_dragon_plan import (
+    build_combat_steps,
+    parse_one_dragon_plan,
+    plan_combat_bases,
+    plan_steps_to_native_settings,
+    resolve_base_name,
+)
+from .tools.one_dragon_report import (
+    parse_execution_layer_report,
+    parse_one_dragon_report,
+)
+from .tools.pathing_routes import (
+    DEFAULT_ROUTE_REPORT_MODE,
+    RouteCatalog,
+    enrich_route_steps,
+    route_report_lines,
+    select_route_reporting,
+)
+from .tools.push_log import step_state, steps_to_push_log
+from .tools.run_report import (
+    attempt_key,
+    build_run_report,
+    canonicalize_steps,
+    render_account_result,
+    report_for_snapshot,
+    step_warning_messages,
+)
+
+logger = get_logger("BetterGI 自动代理")
+
+# 掉落统计（数据源 = BGI 的「奖励识别」）可覆盖的战斗步骤基名：BGI 只在自动秘境与
+# 自动首领讨伐暴露了 RewardRecognitionEnabled（幽境危战无此能力，故不列入）。
+# ⚠️ 该常量与下面的强制开启逻辑、parse_drop_lines 调用、statistics["drop_statistics"]
+#    写入，曾在合并 9 个 PR 时整段丢失（解析模块与通知模板都在、调用点没了，表现为
+#    「开了掉落统计但通知里没有掉落表」）。补回时四处必须一起补，只补解析仍是空表。
+_REWARD_RECOGNITION_STEP_BASES = frozenset({"自动秘境", "自动首领讨伐"})
+# 一条龙队列中「走路径 B 执行层（--startGroups）」的自定义类型：配置组 / 脚本 / 路径 / 录制。
+# 与 BUILTIN_COMBAT_STEP_NAMES 的内置战斗 4 项并列——战斗 4 项由 MASOneDragon 自编排执行层接管，
+# 本集合由 --startGroups 逐个配置组直连执行（均物化为 MAS-{短id}-自定义配置组{N} 配置组后运行）。
+CUSTOM_EXEC_KINDS = frozenset({"js", "pathing", "scriptgroup", "keymouse"})
+
+# BetterGI 项目结构固定相对路径（从 RootPath 派生，不依赖用户存储值）
+# ⚠️ 与前端 BetterGIFarmingScriptEdit.vue 的 BGI_EXE_NAME 保持同步，改这里时需同步改前端
+_BGI_REL_EXE = "BetterGI.exe"
+_BGI_TRACK_PROCESS_NAME = "BetterGI.exe"
+# BetterGI 的 Serilog 日志按天滚动，实际文件名为 better-genshin-impact{yyyyMMdd}.log
+# （不存在无日期后缀的 better-genshin-impact.log）
+_BGI_REL_LOG_DIR = "log"
+_BGI_LOG_FILE_PREFIX = "better-genshin-impact"
+
+# ── BetterGI锄大地硬编码（不存 ConfigItem，随 MAS 版本同步）──────────────
+# BetterGI 使用 Serilog 文件日志，行格式：
+#   [{HH:mm:ss.fff}] [{Level:u3}] [{BgiInstance}] {SourceContext}\n{Message}
+# 成功/失败判定取自 BetterGI 的统一日志片段，BetterGI 不向用户暴露关键词配置。
+#
+# 进程级致命只有下面两种，会直接判异常：
+#   [FTL]          —— BetterGI 自己的 Fatal 级别，出现即进程级崩溃；
+#   「任务启动失败」—— 任务锁被占用（多半残留进程占锁），单条被跳过但整条可信度存疑。
+# ⚠️ 不得把 [ERR] 放进此表：它是 TaskRunner.run 在每个【子任务】的 catch(Exception) 里打印的
+# 「任务级」异常（TaskRunner.cs 的 Run 包裹每条任务/配置组，捕获后不 rethrow，一条龙继续跑
+# 下一条）。直接 BGI 中这是可恢复的“跳过该步继续跑”，一条龙仍会正常走完收尾行；若 MAS 按
+# [ERR] 判 fatal，会把本可直接跑完的一条龙中途强杀（本次已实际复现）。真正跑不动由「收尾行
+# 缺失 + 进程提前退出 / 卡死 / 超时」兜底（见 check_log）。
+_BGI_BUILTIN_FATAL: tuple[tuple[str, str], ...] = (
+    ("[FTL]", "BetterGI 出现致命错误"),
+    ("任务启动失败", "BetterGI 任务启动失败"),
+)
+# 唯一权威收尾是 OneDragonFlowViewModel.RunThreadAsync 在全部任务 + 配置组任务 +
+# CheckRewardsTask 完成后打印的固定行「一条龙和配置组任务结束」（仅正常完成路径，取消/异常
+# 分支会在其前 return，不打印该行）。run 中即使有杂散 [ERR]，只要最终走到收尾行，即证明各步
+# 异常均可恢复，按成功处理。命中条件见 _one_dragon_sequence_done。
+_BGI_SEQUENCE_DONE_MARKER = "一条龙和配置组任务结束"
+# 出现过 [ERR] 后、若连续这么久没有任何新日志行（BGI 既未完成也未退出），判定卡死提前失败。
+# 仅在出错后静默触发，正常推进时 latest_time 会被新行持续刷新、不会误触。
+_BGI_ERR_STALL_MINUTES = 5
+_BGI_LOG_TIME_START = 1
+_BGI_LOG_TIME_END = 13
+_BGI_LOG_TIME_FORMAT = "%H:%M:%S.%f"
+
+# 执行层「必填配置缺失」标记（由 MASOneDragon/main.js 打出）：右栏必填项（如自动首领
+# 讨伐的首领）未填时，main.js 不进 BGI 直接跳过该步并打本标记。字段布局与
+# MAS_STEP_FAIL 一致：``MAS_STEP_MISSING_CONFIG: <步骤 uid> <步骤名> <原因>``。
+#
+# ⚠️ 与 MAS_STEP_FAIL 的分工：后者是运行期异常（识别失败等），按既有决策「单步失败跳过
+# 继续、仅统计数量不判负」；本标记是前置配置错误、重试无用，必须判负并让用户看见——否则
+# 该步被静默跳过、整轮仍报成功，账号表现为「一条龙直接完成」而任务其实没跑。
+_BGI_MISSING_CONFIG_RE = re.compile(
+    r"MAS_STEP_MISSING_CONFIG:\s*(\S+)\s+(\S+)\s+([^\r\n]+)"
+)
+
+# 执行层「部分失败」汇总标记（main.js 收尾打出）：捕获组 = 失败并已被跳过的步数。
+# 按 2026-09-09 决策单步失败仍不判负（跳过继续、计入成功），但必须据此把状态改成
+# 「部分失败」并让通知带上分步表，否则会出现「地脉花没打却显示成功」（2026-09-15 实机）。
+_MAS_PLAN_DONE_WITH_FAILURES_RE = re.compile(r"MAS_PLAN_DONE_WITH_FAILURES\s+(\d+)")
+
+# 切换账号单独执行的超时（秒），超时视为失败并继续一条龙
+_BGI_SWITCH_TIMEOUT_SECONDS = 600
+
+# 路径 B 执行层（战斗 4 项 --startGroups MAS一条龙）单独执行的超时（秒）
+# 执行层空闲超时：on_log 每次收到日志即续期；仅当日志静默超过该时长才判定卡死。
+# （旧实现为固定 900s 墙钟，多实例执行层总耗时可超 20 分钟会被误杀——2026-09-08 实机排障。）
+_BGI_PLAN_COMBAT_IDLE_TIMEOUT_SECONDS = 300
+
+# BetterGI 是单实例：带参启动（startOneDragon / --startGroups）会被已在运行的实例吞掉，
+# 而对侧不会执行任何任务——表现为「一直卡住、游戏不启动」（2026-09-15 实机：MAS 未提权 +
+# Run/UseAdmin=true 时 BGI 被 runas 提权启动，MAS 反而无权终止自己拉起的这个进程）。
+# 故旧实例杀不掉时必须立即中止并给出可操作原因，不能继续启动后干等。
+_BGI_UNKILLABLE_HINT = (
+    "BetterGI 旧进程无法终止（它可能由 MAS 以管理员权限启动，而 MAS 自身未提权）："
+    "请先手动关闭 BetterGI，或以管理员身份运行 MAS 后重试"
+)
+
+# 「杀进程后按进程名复核」的轮询参数：taskkill 报成功 ≠ 进程已消失（2026-09-15 实机：
+# 报成功 3ms 后仍能扫到残留，导致误判「杀不掉」并白中止一次），必须留出真正退出的时间。
+_BGI_EXIT_VERIFY_ATTEMPTS = 6
+_BGI_EXIT_VERIFY_INTERVAL = 0.5
+# 进程退出后给日志监控留出一次轮询机会，避免完成行已写入但尚未读到时误判失败。
+_BGI_RESULT_LOG_GRACE_SECONDS = 2.0
+
+
+async def _wait_bgi_exit(
+    attempts: int = _BGI_EXIT_VERIFY_ATTEMPTS,
+    interval: float = _BGI_EXIT_VERIFY_INTERVAL,
+) -> list[int]:
+    """按进程名轮询等待 BetterGI 完全退出，返回仍未退出的 PID 列表（空列表=已退干净）。
+
+    两条都必须按进程名复核：``taskkill`` 返回成功不代表进程已经消失；
+    ``process.kill_process`` 还会把「读不到 exe 路径」的提权实例归入 uncertain_pids 而漏判成功。
+    """
+    remaining: list[int] = []
+    for _ in range(attempts):
+        remaining = await asyncio.to_thread(find_pids_by_name, _BGI_TRACK_PROCESS_NAME)
+        if not remaining:
+            return []
+        await asyncio.sleep(interval)
+    return remaining
+
+
+# BetterGI 管理的原神游戏进程名，取自 BetterGI 源码
+# TaskContext.GetGenshinGameProcessNameList()；任务结束后按此顺序逐一尝试关闭。
+# 上游给出的是不含后缀的主名，此处补成完整映像名——psutil 的 name 与 taskkill /IM
+# 要的都是完整映像名，只带主名会让 find_pids_by_name 的精确比较恒不命中
+# （ZzzOd / OkNte 同类常量同此口径）
+_BGI_GAME_PROCESS_NAMES: tuple[str, ...] = (
+    "YuanShen.exe",  # 官服 / B服（国服）
+    "GenshinImpact.exe",  # 国际服
+    "Genshin Impact Cloud Game.exe",  # 云原神（国际）
+    "Genshin Impact Cloud.exe",  # 云原神（备用进程名）
+)
+# 本地客户端进程名（官服/B服/国际服共用）：混服路径校验只针对本地客户端，
+# 云原神无本地安装路径概念，不参与存活客户端与用户路径的一致性比较
+_BGI_LOCAL_GAME_PROCESS_NAMES: tuple[str, ...] = ("YuanShen.exe", "GenshinImpact.exe")
+
+# 多账号连跑：上一账号收尾 taskkill /F 返回 ≠ 进程已从系统快照消失（原神
+# 提交内存大，内核异步回收需数秒），下一账号的「已在运行」检测会扫到正在
+# 回收的进程而误判跳过启动（2026-10-14 实机：3 账号连跑第 2 个切号必失败）。
+# 收尾后等游戏进程完全退出再放行下一账号；上限对齐切号的窗口等待宽限期。
+_GAME_EXIT_WAIT_SECONDS = 120.0
+_GAME_EXIT_POLL_INTERVAL = 1.0
+
+# 账号服务器（Switch.resource）→ 应使用的客户端渠道；客户端渠道由
+# game_info.detect_channel 识别（config.ini channel/cps + 主程序名）
+_RESOURCE_EXPECTED_CHANNEL: dict[str, str] = {
+    "官服": "官服",
+    "B服": "B服",
+    "亚服": "国际服",
+    "欧服": "国际服",
+    "美服": "国际服",
+    "港澳台服": "国际服",
+}
+
+
+def _one_dragon_sequence_done(log: str) -> bool:
+    """判定整条一条龙序列是否完成。
+
+    以 BetterGI 唯一权威收尾行为准：``一条龙和配置组任务结束``。它只在全部任务 +
+    配置组任务 + CheckRewardsTask 都完成后打印；任何子任务（含切换账号配置组）边界的
+    「→ 任务结束」或「配置组任务执行: X/Y」都不代表整条完成，不得据此判成功。
+
+    Args:
+        log: 本次运行的累计日志文本。
+
+    Returns:
+        True 表示整条一条龙已完成。
+    """
+    return _BGI_SEQUENCE_DONE_MARKER in log
+
+
+def _latest_repo_progress(log: str) -> str | None:
+    """从累计日志中提取最近一条值得转述的脚本仓库下载/更新进展行。
+
+    BGI 把仓库更新/下载进展打在不带方括号前缀的消息行；转述给用户后，切号/一条龙
+    启动时「正在下载脚本」就不会被误认为卡死。
+    Serilog 每行消息在带 ``[HH:mm:ss]`` 前缀的头行之后另起一行，这里只匹配消息行。
+    按时间从后往前找，命中即返回相干文案；无进展（或不在下载/更新阶段）返回 None。
+    """
+    for ln in reversed(log.splitlines()):
+        ln = ln.strip()
+        if not ln or ln.startswith("["):
+            continue
+        if "浅克隆仓库" in ln:
+            return "正在从脚本仓库下载脚本（首次克隆/仓库冷启动，可能耗时较长，请耐心等待）..."
+        if "拉取对象" in ln:
+            return "正在向脚本仓库拉取 git 对象..."
+        if "开始静默更新脚本仓库" in ln:
+            return "正在静默更新脚本仓库..."
+        if "自动更新订阅脚本完成" in ln:
+            return f"脚本仓库更新完成: {ln}"
+        if "本地仓库已是最新" in ln:
+            return "脚本仓库已是最新，无需下载"
+    return None
+
+
+def _is_switch_script_updated(log: str) -> bool:
+    """切号脚本是否已在本次日志中被检出。"""
+    return '更新脚本成功: "js/SwitchAccountMultipleMode"' in log
+
+
+# ── 切队配置错误识别 ─────────────────────────────────
+# 一条龙里的战斗队伍（PartyName）若在游戏内置找不到，BGI 切队会把整条一龙任务打崩：
+#   - OCR 扫描不到名单：SwitchPartyTask 打「未找到队伍: <名>，返回主界面」；
+#   - 直接抛异常：SwitchPartyTask.Start 第202行 Enumerable.Last() 取不到匹配项 →
+#     InvalidOperationException "Sequence contains no elements" → 自动地脉花等任务打 [ERR]。
+# 两者都说明配置的战斗队伍名不合法。命中时给明确报错（指明队伍名），而非笼统的
+# 「任务执行异常」/「完成任务前退出」。
+_BGI_PARTY_SWITCH_RE = re.compile(r'尝试切换至队伍:\s*["“]?([^"”\n]+)["”]?\s*$', re.M)
+_BGI_PARTY_ERROR_HINTS = ("未找到队伍", "Sequence contains no elements")
+
+
+def _party_config_error(log: str) -> str | None:
+    """检测切队配置错误（战斗队伍名在游戏内置找不到），返回出错队伍名；无则 None。"""
+    if not ("尝试切换至队伍" in log and any(h in log for h in _BGI_PARTY_ERROR_HINTS)):
+        return None
+    m = _BGI_PARTY_SWITCH_RE.search(log)
+    if not m:
+        return None
+    name = m.group(1).strip()
+    return name or None
+
+
+# ── 进副本后「打不了 / 卡在副本里」的提示 ─────────────────
+# 战斗队伍在游戏内存在、但 BGI 拿它匹配不到自动战斗脚本时（AutoDomainTask →
+# CombatScriptBag.FindCombatScript 打「未匹配到任何战斗脚本」），BGI 会把自动秘境直接结束掉：
+# 副本进了、仗没打，人还留在副本里；紧接着领奖的切队也会因「未能返回主界面」失败。
+# 两种情况 BGI 都照打「任务结束」继续后面的任务，只看收尾标记会整条判成功——这里给用户
+# 可操作的原因（分步表判失败由 one_dragon_report._BGI_STEP_FATAL_HINTS 负责）。
+_BGI_PARTY_ROLES_RE = re.compile(r'识别到的队伍角色[:：]\s*"([^"]+)"')
+
+
+def _combat_script_miss_hint(log: str) -> str | None:
+    """「队伍匹配不到自动战斗脚本」（进副本后无法开打）的用户可读提示；无则 None。"""
+    if "未匹配到任何战斗脚本" not in log:
+        return None
+    roles = _BGI_PARTY_ROLES_RE.findall(log)
+    party = roles[-1].strip() if roles else ""
+    who = f"队伍「{party}」" if party else "当前队伍"
+    return (
+        f"{who}在 BGI 的自动战斗里没有匹配的脚本，进副本后无法开打（该任务被跳过）；"
+        "请在 BGI「自动战斗」里为该队伍配置脚本，或改用已有脚本的队伍"
+    )
+
+
+def _back_to_main_failed_hint(log: str) -> str | None:
+    """「切队回不到主界面」（游戏被留在副本/子界面）的用户可读提示；无则 None。"""
+    if "未能返回主界面" not in log:
+        return None
+    return (
+        "切换队伍失败：游戏被留在副本/子界面（未能返回主界面），"
+        "本次领奖等后续步骤未干成；请手动回到主界面后重试"
+    )
+
+
+def _missing_config_reasons(log: str) -> list[str]:
+    """从执行层累计日志提取「必填配置缺失」的用户可读原因（``步骤名：原因``）。
+
+    标记行含步骤 uid，对用户无意义；这里只保留步骤名与原因，直接用于调度台/日志
+    提示（如「自动首领讨伐：未选择首领」）。同一原因重复出现由调用方去重。
+    """
+    return [
+        f"{m.group(2)}：{m.group(3).strip()}"
+        for m in _BGI_MISSING_CONFIG_RE.finditer(log)
+    ]
+
+
+def _plan_bool(value: Any) -> bool:
+    """Plan settings 里的布尔兼容写法（真布尔 / "true" / 1）。"""
+
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "on"}
+    return bool(value)
+
+
+def _merge_one_dragon_reports(*phases: list[dict] | None) -> list[dict] | None:
+    """把各相的分步表按执行顺序拼成一张表，并重编号 ``1/N…N/N``。
+
+    一次任务最多两相：执行层（``--startGroups`` 直连战斗 4 项）先跑、原生一条龙（日常）
+    后跑，拼起来就是真实执行顺序。两相各自都从 1 开始编号，直接拼会出现两个 ``1/4``、
+    ``1/3``，故按合并后的长度重编号；相内顺序与各步的 ``start``/``end`` 原样保留。
+    全部相都没有步骤时返回 None，调用方据此省略通知里的整块。
+    """
+    merged: list[dict] = []
+    for steps in phases:
+        for step in steps or []:
+            merged.append({**step, "index": len(merged) + 1})
+    if not merged:
+        return None
+    for step in merged:
+        step["total"] = len(merged)
+    return merged
+
+
+class AutoProxyTask(AutoProxyWorker):
+    """BetterGI 自动代理：拼 `startOneDragon <configName>` 启动并监控日志"""
+
+    def __init__(self, expander, user, config, *, device=None):
+        super().__init__(expander, user, config, device=device)
+        self.execution_failure_summary = ""
+        self.script_config = expander.script_config
+        self._replay = FailureReplay()
+        self.cur_user_item = user
+        self.cur_user_uid = uuid.UUID(user.info.user_id)
+        self.cur_user_config = config
+        self.push_log_mode = config.notify.push_log_mode
+        self.push_log = []
+        self.error_screenshot_mode = "关闭"
+        self._error_screenshots = ErrorScreenshotCollector(mode="关闭")
+        self._reset_error_screenshots()
+        self.route_report_mode = DEFAULT_ROUTE_REPORT_MODE
+        self.route_report_lines = []
+        self._reset_route_reporting()
+        self._reset_v2_report_context()
+        self._log_progress = {}
+        self._ready = False
+        self._user_scripts_started = False
+        # 配置来源决定「谁拥有本次运行的配置」：原生来源 = 用 BGI 所选原生配置，MAS 不接管
+        # （一条龙配置名回到 Task.one_dragon_config_name，前端也据此显示原生控件）；
+        # shared/independent = MAS 侧配置（托管级共享 / per-user 独立）。
+        # 注：覆写常规配置不参与这里的判定——它在原生来源下的语义是「要不要把面板值写入
+        # 原生配置」，与「用哪份配置启动」是两件事，混在一起会让原生来源被锁回 MAS 槽位。
+        # （合并 dev #781「全专项覆写常规配置开关语义」时保留本分支这一语义：见下 writes_native_config。）
+        self.config_base = read_config_base(self.cur_user_config)
+        # 配置来源决定「谁拥有本次运行的配置」：原生来源 = 用 BGI 所选原生配置，MAS 不接管；
+        # 脚本/账号 = MAS 侧配置。**覆写常规配置不参与这个判定**（维护者决策：放弃把覆写常规配置
+        # 当作配置来源开关）——它在原生来源下只表示「要不要把面板值写进那份原生配置」，
+        # 见下方 writes_native_config。
+        # 注：此处与 dev #781 的 use_mas_config = IfQuickConfig 相左，PR 内已同步调整 dev 的
+        # test_quick_config_sources 相应断言，评审时请一并确认。
+        self.use_mas_config = self.config_base != CONFIG_BASE_NATIVE
+        # 配置存储 owner（shared → Default、independent → 账号 UUID）：只决定副本目录与
+        # 备份归档位置；物化组名 `MAS-{短id}-*`、槽位标记、日志仍用真实账号（cur_user_uid）。
+        self.config_owner = config_source.config_owner(self.script_config, config)
+        # 任务字段视图：shared 取托管 `Shared`，否则取账号 `OneDragon`（两侧同名字段）。
+        # 只用于**读**；账号私有字段（`BossClaimCounts`）始终从 `cur_user_config.one_dragon` 读写。
+        self.od_fields = config_source.task_fields(self.script_config, config)
+        # v2 三流程：run_account 走独立 FlowRunner 分支（原生日常容器 + 自由执行层），
+        # 绝不回落到旧 queue/groups/plan 两阶段路径。配置在 prepare_account 严格校验。
+        self._flow_v2 = bool(
+            self.use_mas_config
+            and int(getattr(self.od_fields, "flow_version", 0) or 0) >= 2
+        )
+        self.flow_config: dict[str, Any] | None = None
+        self._flow_summary: dict[str, Any] | None = None
+        self._v2_daily_task_names: list[str] = []
+        self._v2_launch_started = False
+        self._exec_launch_started = False
+        self._exec_stop_confirmed = False
+        self._v2_pending_receipts: list[Any] = []
+        self.daily_stamina_queue: list[dict[str, Any]] = []
+        # 原生来源 + 覆写常规配置开启：把面板值写入 BGI **那份原生配置**（运行前快照、结束还原）。
+        # 与 use_mas_config 分开：后者只决定「用哪份配置启动」，这里决定「要不要接管写入」。
+        # ⚠️ 该开关已从 BetterGI 账号页隐藏，改由配置来源派生（BetterGIFarmingUserConfig.load：
+        # 原生来源 = 关，脚本 / 账号 = 开），故此处对原生来源恒为假 —— 整条 _write_native_one_dragon
+        # 路径当前不可达（含一条龙平面周表键那部分写入）。按维护者决策保留实现，
+        # 将来若恢复开关可直接复用。
+        self.writes_native_config = self.config_base == CONFIG_BASE_NATIVE and bool(
+            self.cur_user_config.info.if_quick_config
+        )
+        # 原生配置的运行前快照与本次写入内容（还原前比对，保护运行期间的外部修改）
+        self._native_one_dragon_snapshot: dict | None = None
+        self._native_one_dragon_written: dict | None = None
+        self.cur_user_log: LogRecord | None = None
+        self.bettergi_process_manager: ProcessManager | None = None
+        # MAS 方式切号的托管游戏启动器（游戏不随后端退出，见
+        # _mas_launch_game_for_switch 的 breakaway 说明）
+        self.switch_game_manager: ProcessManager | None = None
+        self.wait_event: asyncio.Event | None = None
+        self.script_root_path: Path | None = None
+        self.exec_plan_steps: list[dict[str, Any]] = []
+        self.default_strategy_path: str = ""
+        self.script_exe_path: Path | None = None
+        self.script_target_process_info: ProcessInfo | None = None
+        self.log_monitor: LogMonitor | None = None
+        # 切队配置错误报错只推送一次，避免每个日志回调重复刷屏
+        self._party_err_pushed = False
+        # 运行时提示（找不到自动战斗脚本、切队回不到主界面）同样只推一次
+        self._bgi_hints_pushed: set[str] = set()
+        # 首领讨伐「累计成功领奖上限」：本次开了上限的步骤 uid、以及已判定跳过的步骤名。
+        # 计数只在执行层路径生效（BGI 的 OneDragonTaskItem 计数被 dispatcher 绕过）。
+        self._boss_claim_limited_uids: set[str] = set()
+        self._boss_claim_counts: dict[str, int] = {}
+        self._boss_limit_skipped: list[str] = []
+        self._boss_claims_recorded = False
+
+    async def check_account(self) -> str:
+        # 共享来源且尚未播种（存量/手工配置）：先用本账号配置补一份，避免本次跑默认值
+        with suppress(Exception):
+            await config_source.ensure_shared_seed(
+                self.script_config, self.cur_user_config
+            )
+        # 跨日重置：必须在 ProxyTimesLimit 上限比较之前完成，否则昨日达上限的用户
+        # LastProxyDate/ProxyTimes 永不被重置，从次日起被永久跳过（对齐 ZzzOd）。
+        self.curdate = datetime.now(tz=UTC4).strftime("%Y-%m-%d")
+        if (
+            self.cur_user_config.data.last_proxy_date.strftime("%Y-%m-%d")
+            != self.curdate
+        ):
+            self.cur_user_config.data.last_proxy_date = datetime.now(tz=UTC4)
+            await self.cur_user_config.commit()
+            self.cur_user_config.data.proxy_times = 0
+            await self.cur_user_config.commit()
+
+        root = self.script_config.info.root_path
+        if root is None or not root.is_dir():
+            return "请设置 BetterGI 脚本路径"
+        if not (root / _BGI_REL_EXE).is_file():
+            return "请设置 BetterGI 脚本路径"
+
+        if (
+            self.script_config.run.proxy_times_limit != 0
+            and self.cur_user_config.data.proxy_times
+            >= self.script_config.run.proxy_times_limit
+        ):
+            await self.cur_user_item.set_state(status="跳过")
+            return "今日代理次数已达上限, 跳过该账号"
+        if self.cur_user_config.info.remained_day == 0:
+            await self.cur_user_item.set_state(status="跳过")
+            return "账号剩余天数为 0, 跳过该账号"
+
+        # MAS 方式切号的前置校验（对齐 MaaEnd：不满足直接报错而非运行期失败）。
+        # MAS 侧实现覆盖官服（miHoYo 登录界面）与B服（bilibili 登录记录面板）；
+        # 国际服请沿用 BetterGI 脚本方式（Run.account_switch_method = BGI）。
+        # 只校验「填了账号、要执行切号」的账号：未配账号 = 不切号，对任何服务器都是
+        # 合法配置（国际服未配账号不应被拦，2026-09-24 复核）。
+        method = self._account_switch_method()
+        resource = str(self.cur_user_config.switch.resource or "官服").strip()
+        account = str(self.cur_user_config.info.id or "").strip()
+        if method == "MAS" and account:
+            if resource == "官服":
+                if not str(self.cur_user_config.info.password or ""):
+                    # 无密码走下拉列表匹配，要求账号能生成掩码锚点（手机号/邮箱）；
+                    # 第三方登录账号没有打码锚点，无法在登录记录中定位
+                    if "*" not in account_switch.mask_account(account):
+                        await self.cur_user_item.set_state(status="异常")
+                        return (
+                            "MAS 方式下拉列表切换需要手机号或邮箱账号，"
+                            "第三方登录账号请填写密码走账号+密码方式"
+                        )
+            elif resource != "B服":
+                await self.cur_user_item.set_state(status="异常")
+                return (
+                    "MAS 方式账号切换暂仅支持官服/B服用户，"
+                    "请改回 BetterGI 脚本切换方式或调整该账号的服务器"
+                )
+            # B服的「账户」字段即B站用户名：未填时由外层 account 条件放行、运行期
+            # 跳过切换（同 OK-WW 未配置账号语义），填了即按昵称匹配选号
+
+        # 渠道一致性校验（仅对填了账号、要执行切号的用户）：官服/B服/国际服是三个
+        # 互相隔离的客户端（B站账号无法登录官服客户端），客户端渠道与账号服务器
+        # 不符时整条任务链都不成立，提前给出可操作错误而非运行期莫名失败。
+        # 不切号的用户不校验——其 Switch.resource 可能只是未改动的默认值。
+        if account:
+            expected = _RESOURCE_EXPECTED_CHANNEL.get(resource)
+            if expected:
+                info = game_info.read_game_info(
+                    root, str(client_executable_path(self.cur_user_config) or "")
+                )
+                if info["channel"] and info["channel"] != expected:
+                    await self.cur_user_item.set_state(status="异常")
+                    return (
+                        f"该账号服务器为 {resource}，但游戏客户端是"
+                        f"{info['channel']}客户端（{info['installPath']}）；"
+                        "请在账号配置中为该账号指定对应的游戏客户端路径，"
+                        "或调整 BetterGI 的游戏路径"
+                    )
+
+        return "Pass"
+
+    async def prepare_account(self):
+        self._reset_error_screenshots()
+        self._reset_route_reporting()
+        self._reset_v2_report_context()
+        self.bettergi_process_manager = ProcessManager(reseek_target=True)
+        self.wait_event = asyncio.Event()
+
+        self.user_start_time = datetime.now()
+        self.log_start_time = datetime.now().astimezone()
+
+        # ── 所有 Script 路径从 RootPath 实时派生，不依赖 ConfigItem 存储值 ──
+        script_root_path = self.script_config.info.root_path
+        if script_root_path is None:
+            raise ValueError("RootPath未配置，请检查路径设置")
+        self.script_root_path = script_root_path
+        self.script_exe_path = self.script_root_path / _BGI_REL_EXE
+
+        # 提权启动的 BGI 无法被未提权的 MAS 接管（OpenProcess 拒绝访问）或可靠终止。
+        # 统一改为继承 MAS 权限；这里把「UseAdmin 开了但 MAS 没提权」讲清楚，避免用户
+        # 以为是插件没生效。
+        if self.script_config.run.use_admin and not IS_ELEVATED:
+            message = (
+                "托管开启了「以管理员权限运行」，但 MAS 未提权：BetterGI 本次以普通权限启动。"
+                "如需管理员权限，请以管理员身份运行 MAS（提权后的 BGI 无法被普通权限的 MAS 接管）。"
+            )
+            logger.warning(message)
+            await self._push_dispatch_log(message)
+        if self._flow_v2 and not IS_ELEVATED:
+            # 实机证据（0.68.0）：BetterGI 启动时会自行 runas 提权，非提权的 MAS 随即在
+            # OpenProcess 上被拒绝访问，任务被判异常、旧进程/提权新进程失去监控，后续
+            # startOneDragon 还会被残留单实例吞掉。三流程在拉起任何进程前先 fail-closed。
+            raise RuntimeError(
+                "三流程 v2 运行需要 AUTO-MAS 自身以管理员权限运行：BetterGI 启动时会自行提权，"
+                "非提权的 MAS 无法监控或终止它（OpenProcess 拒绝访问），可能留下残留 BetterGI "
+                "吞掉后续流程启动。请右键「以管理员身份运行」AUTO-MAS 后重试。"
+            )
+
+        self.script_target_process_info = ProcessInfo(
+            name=_BGI_TRACK_PROCESS_NAME,
+            exe=str(self.script_exe_path),
+            cmdline=None,
+        )
+
+        self.log_time_range = (_BGI_LOG_TIME_START, _BGI_LOG_TIME_END)
+        self.log_time_format = _BGI_LOG_TIME_FORMAT
+        self.log_monitor = LogMonitor(
+            self.log_time_range,
+            self.log_time_format,
+            self.check_log,
+        )
+
+        # 「独立配置」开启时：一条龙配置名固定为 MAS 专属槽位「MAS独立配置」，
+        # 忽略用户旧所选名（Task.one_dragon_config_name 冻结不用），BGI 同名实配全程零接触；
+        # 关闭时维持现状：原生来源 BGI 所选实配、MAS 不干预。
+        self.one_dragon_config = (
+            one_dragon.launch_slot_name()
+            if self.use_mas_config
+            else one_dragon.resolve_config_name(
+                str(self.cur_user_config.task.one_dragon_config_name or "")
+            )
+        )
+        if self.use_mas_config and not self._flow_v2:
+            self.one_dragon_groups = list(self.od_fields.groups or [])
+            self.use_custom_groups = bool(self.od_fields.if_use_custom_groups)
+            self.one_dragon_custom_groups = one_dragon.parse_custom_groups(
+                self.od_fields.custom_groups or ""
+            )
+        else:
+            # v2 不读取旧 groups/custom_groups/queue 作为运行真相；原生直通来源不属于 v2。
+            self.one_dragon_groups = []
+            self.use_custom_groups = False
+            self.one_dragon_custom_groups = []
+        # 「队伍配置」总开关与队伍表：开启时按「战斗场景」选队（第 1 层优先级）；
+        # 关闭时数据保留但除通用队伍外一律不参与匹配（通用队伍照旧生效）。
+        self.use_teams = self.use_mas_config and bool(self.od_fields.if_use_teams)
+        self.one_dragon_teams = (
+            team_resolver.parse_teams(self.od_fields.teams or "")
+            if self.use_mas_config
+            else []
+        )
+        # 队伍配置的命名高级战斗策略：真实 AutoFight 字段按五项战斗高级作用域保存。
+        from .tools import fight_profiles
+
+        _raw_advanced = getattr(self.od_fields, "advanced_strategies", "[]")
+        _explicit_advanced = (
+            (
+                fight_profiles.parse_explicit_strategies(_raw_advanced)
+                if fight_profiles.is_v2(_raw_advanced)
+                else autofight.parse_advanced_strategies(_raw_advanced)
+            )
+            if self.use_mas_config
+            else []
+        )
+        # 三流程 v2：默认高级策略是创建时从原生读取的完整快照，自定义策略是在它
+        # 之上的增量。运行时先求完整有效配置，之后才可能发现“A 覆盖、B 继承”的
+        # 差异；不能继续拿各自声明的少量叶子直接合并全局。
+        self._advanced_inheritance_v2 = bool(self._flow_v2 and self.use_mas_config)
+        self.advanced_strategies_explicit = _explicit_advanced
+        if self._advanced_inheritance_v2:
+            self.advanced_strategies = fight_profiles.resolve_strategies(
+                self.script_root_path,
+                _raw_advanced,
+                getattr(self.od_fields, "auto_fight_defaults", "{}"),
+            )
+        else:
+            self.advanced_strategies = _explicit_advanced
+        # 战斗步骤 uid → 生效高级策略名；执行层物化时按 (策略, 任务作用域) 分批。
+        self.advanced_step_profiles: dict[str, str] = {}
+        # 可视化队列（有序条目，含重复实例）：决定运行时 TaskOrder 重建顺序；
+        # 为空/非法时 write_user_one_dragon 回退旧行为（沿用副本 TaskOrder 相对顺序）
+        self.one_dragon_queue = (
+            one_dragon.parse_one_dragon_queue(self.od_fields.queue or "")
+            if self.use_mas_config and not self._flow_v2
+            else []
+        )
+        # 原生来源模式（非独立配置）下 MAS 不干预一条龙：禁用执行层与自定义项执行层，
+        # 仅按所选实配名裸跑 BGI 一条龙（启动参数已固定 startOneDragon <configName>）。
+        # 否则残留的 UseExecutionLayer/Plan/Queue 会触发路径 B 执行层，违背原生来源设计初衷。
+        self.use_execution_layer = self._flow_v2 or (
+            bool(self.use_mas_config) and bool(self.od_fields.use_execution_layer)
+        )
+        # 路径 B（自定义项执行层）：队列中 kind ∈ CUSTOM_EXEC_KINDS 的条目与战斗 4 项一起，
+        # 由 one_dragon_bridge 按左栏队列顺序切成「段」（MAS-{短id}-执行层段{N}），在**同一次**
+        # ``--startGroups <段名...>`` 里顺序执行。本类只负责计算「是否有自定义项需由执行层
+        # 接管」与门控；具体段名在 _write_one_dragon_config 切段时确定（见 main_task）。
+        self.custom_exec_items = [
+            q
+            for q in (self.one_dragon_queue or [])
+            if str(q.get("kind", "")) in CUSTOM_EXEC_KINDS
+            and str(q.get("name", "")).strip()
+        ]
+        self.custom_exec_enabled = self.use_execution_layer and bool(
+            self.custom_exec_items
+        )
+        # 路径 B 执行层开关与 Plan：UseExecutionLayer 开且 Plan 含启用的战斗 4 项时进入 plan 模式。
+        # 只有「Plan 中配过该组」且「队列中该条目启用」的战斗组才由执行层接管，其余战斗组
+        # 留在一条龙副本（_write_one_dragon_config 只剔除实际接管的组，避免重复执行）。
+        # 条件比 dev #781 宽一档：原生来源 + 覆写常规配置时**要**算 Plan——那一路由
+        # _write_native_one_dragon 把 Plan 写成原生设置，不算出来就没内容可写。
+        _plan_steps = (
+            parse_one_dragon_plan(self.od_fields.plan or "")
+            if self.use_mas_config or getattr(self, "writes_native_config", False)
+            else []
+        )
+        if self._flow_v2:
+            # v2 唯一真相：daily.staminaOrder（顺序/启停）+ 同 uid 的 Plan 实例设置。
+            # 不从旧 queue/groups 推断任何一步；引用缺失/类型不符直接 fail-closed。
+            self.flow_config = flow_model.validate_flows(self.od_fields.flows)
+            self.plan_combat_steps = flow_runner.select_daily_stamina_steps(
+                self.flow_config, _plan_steps
+            )
+            self.daily_stamina_queue = flow_runner.daily_stamina_queue(
+                self.plan_combat_steps
+            )
+        else:
+            # 这次实际跑谁：Plan 中启用、且队列行启用、且组开关允许的战斗 4 项（各带自身 settings）。
+            self.plan_combat_steps = build_combat_steps(
+                _plan_steps, self.one_dragon_queue, self.one_dragon_groups
+            )
+        # 谁归执行层负责（不看启停）：只要 Plan 里配过该战斗组的实例，就不再交回原生一条龙
+        # 执行——开则由战斗段跑，关则本次不跑。_write_one_dragon_config 用它决定原生副本
+        # 剔除谁；不能用 plan_mode 代替：全部行都关掉时 plan_mode 为假，战斗项会整体落回
+        # 原生副本照跑，与界面「已关」不符（2026-09-12 实机排障）。
+        self.plan_combat_bases = plan_combat_bases(_plan_steps)
+        # Plan 里可能残留已改名/删除的策略名，BGI 拿到会直接抛「战斗脚本文件不存在」，
+        # 运行前先按 User/AutoFight 现状清理（支持 .json 与子目录，避免误清有效策略）。
+        self._sanitize_plan_strategies()
+        # 路径 B 回退：顶层「通用战斗队伍」(OneDragon.party_name) 默认填入各战斗步骤的
+        # 队伍字段，与路径 A（write_user_one_dragon 把 PartyName 写入秘境/首领，并经
+        # apply_global_battle_team 写入地脉花/幽境全局配置）保持一致。仅在对应的 per-group
+        # 队伍字段为空时注入，已显式设置的队伍不覆盖。
+        _default_party = (
+            str(self.od_fields.party_name or "").strip()
+            if self.use_mas_config or getattr(self, "writes_native_config", False)
+            else ""
+        )
+        if _default_party:
+            _TEAM_FIELD_BY_BASE = {
+                "自动秘境": "partyName",
+                "自动地脉花": "team",
+                "自动幽境危战": "fightTeamName",
+                "自动首领讨伐": "teamName",
+            }
+            for _step in self.plan_combat_steps:
+                _base = resolve_base_name(str(_step.get("name", "")))
+                _field = _TEAM_FIELD_BY_BASE.get(_base)
+                if not _field:
+                    continue
+                _settings = _step.get("settings")
+                if not isinstance(_settings, dict):
+                    _settings = {}
+                    _step["settings"] = _settings
+                if not _settings.get(_field):
+                    _settings[_field] = _default_party
+        # 掉落统计（账号级开关，默认开）：数据源是 BGI 的「奖励识别」，因此开启时强制把
+        # 本次会跑的战斗步骤打开识别（执行层走 Plan.settings），并在运行前把 BGI 全局
+        # autoDomainConfig.rewardRecognitionEnabled 置 true（覆盖原生一条龙路径）。
+        self.drop_statistics_enabled = bool(
+            self.cur_user_config.notify.if_send_drop_statistics
+        )
+        if self.drop_statistics_enabled:
+            for _step in self.plan_combat_steps:
+                if (
+                    resolve_base_name(str(_step.get("name", "")))
+                    not in _REWARD_RECOGNITION_STEP_BASES
+                ):
+                    continue
+                _settings = _step.get("settings")
+                if not isinstance(_settings, dict):
+                    _settings = {}
+                    _step["settings"] = _settings
+                _settings["rewardRecognitionEnabled"] = True
+
+        # 节点详情推送模式（账号级三态）：关闭时 final_task 不注入节点详情，
+        # 报告聚合（build_user_result_text）自然只有结果行。写回 UserItem 供
+        # final_task 收尾读取——prepare 在此之前崩溃时读到 UserItem 默认「汇总」，
+        # 不会 AttributeError 掩盖原始错误。
+        self.push_log_mode = str(self.cur_user_config.notify.push_log_mode or "汇总")
+
+        # 第 1 层（最高优先级）：队伍配置表按「战斗场景」匹配选队，写入独立的
+        # masTeamOverride / masStrategyOverride，由执行层 main.js 以最高优先级读取，
+        # 从而压过每周行与步骤级字段（「按任务决定队伍」优先于「按日期决定」）。
+        # 只在总开关开启且表非空时介入；随机在一次运行内固定（此处一次性解析）。
+        if self.use_teams and self.one_dragon_teams:
+            _hit = team_resolver.apply_teams_to_steps(
+                self.plan_combat_steps, self.one_dragon_teams
+            )
+            logger.info(
+                f"队伍配置：总开关开启，{len(self.one_dragon_teams)} 个队伍参与匹配，"
+                f"{_hit} 个战斗步骤按场景命中队伍"
+            )
+        # 命中队伍的高级策略：把对应 scopes 的显式 AutoFight 覆盖登记到步骤。
+        # 首领/地脉花的任务字段直接覆盖本次 Plan 副本；其余原生 AutoFight 字段在执行
+        # 层分批启动前写入对应原生载体，批次结束精确还原。
+        self._apply_advanced_strategies_to_steps()
+        # 执行层副本必须在此刻（队伍配置写回之后）生成：它决定 main.js 读到的
+        # masTeamOverride/masStrategyOverride，并把策略名解析成绝对路径。
+        # 累计领奖上限必须在深拷贝**之前**应用，截断后的 runCount 才会进执行层 Plan。
+        await self._apply_boss_claim_limits()
+        self._build_exec_plan_steps()
+        self.plan_mode = self.use_execution_layer and bool(self.plan_combat_steps)
+        self.launch_config_name = self.one_dragon_config
+        self.bettergi_args = ["startOneDragon", self.launch_config_name]
+
+        self.run_complete = False
+
+        # 通用战斗队伍/策略落到全局 config.json 前的叶子快照，None 表示尚未接管
+        self._reseed_global_config: dict | None = None
+        # 本次物化到 BGI User/ScriptGroup 的前缀配置组文件（运行结束删除）
+        self._materialized_script_groups: list[Path] = []
+        # 执行层「段」组文件与组名（按左栏队列顺序切分，运行结束删除）
+        self._materialized_exec_groups: list[Path] = []
+        self.exec_group_names: list[str] = []
+        # 本次真实会运行的阶段类型：共享 AutoFight 默认只能在内置战斗实际运行、
+        # 且没有混排自定义组时注入，避免全局覆盖串给继承原生的自定义路线。
+        self._exec_runs_builtin_combat = False
+        self._exec_runs_custom_groups = False
+        self._native_runs_builtin_combat = False
+        self._native_runs_custom_groups = False
+        # 执行层每个段按队列顺序记录 (BGI 组名, 作用域 builtin/custom)。
+        self._exec_group_scopes: list[tuple[str, str]] = []
+        self._exec_group_profiles: list[str] = []
+        # 执行层「部分失败」的步数：单步失败已跳过继续、不判负，但状态/通知要标出来
+        self.partial_failed_steps = 0
+        self.warning_steps = 0
+
+    def _reset_error_screenshots(self) -> None:
+        """每个账号重新建立采集器；新配置缺省时保持关闭，不意外抓屏。"""
+
+        notify = getattr(self.cur_user_config, "notify", None)
+        self.error_screenshot_mode = str(
+            getattr(notify, "error_screenshot_mode", "关闭") or "关闭"
+        )
+        self._error_screenshots = ErrorScreenshotCollector(
+            mode=self.error_screenshot_mode,
+            account=str(getattr(self.cur_user_item, "name", "") or ""),
+        )
+
+    async def _capture_error_signals(self, lines: list[str]) -> int:
+        """按新增日志逐条留图；任何诊断失败都不能打断日志监控。"""
+
+        collector = getattr(self, "_error_screenshots", None)
+        if collector is None or not collector.enabled or not lines:
+            return 0
+        captured = 0
+        for signal in scan_error_signals(lines):
+            if await collector.capture(signal):
+                captured += 1
+        return captured
+
+    async def _capture_error_screenshot(self, trigger: str) -> bool:
+        collector = getattr(self, "_error_screenshots", None)
+        if collector is None or not collector.enabled:
+            return False
+        return await collector.capture(trigger)
+
+    def _reset_route_reporting(self) -> None:
+        notify = getattr(self.cur_user_config, "notify", None)
+        mode = str(
+            getattr(notify, "route_report_mode", DEFAULT_ROUTE_REPORT_MODE)
+            or DEFAULT_ROUTE_REPORT_MODE
+        )
+        self.route_report_mode = (
+            mode
+            if mode in ("跟随通用", "无", "简洁", "详细")
+            else DEFAULT_ROUTE_REPORT_MODE
+        )
+        self.route_report_lines = []
+
+    def _reset_v2_report_context(self) -> None:
+        """每次账号运行重新绑定尝试；旧运行日志不进入本次报告。"""
+
+        self._v2_attempt_counts = {}
+        self._v2_attempt_evidence = {flow: [] for flow in flow_model.FLOW_ORDER}
+        self._v2_run_report = None
+        self._v2_terminal_state = None
+
+    def _mark_v2_terminal_state(
+        self,
+        kind: str,
+        reason: str,
+        message: str,
+        *,
+        status: str,
+    ) -> None:
+        """记录账号边界已判明的终态；它优先于流程聚合出的取消/空结果。"""
+
+        self._v2_terminal_state = {
+            "kind": kind,
+            "reason": reason,
+            "message": message,
+            "status": status,
+        }
+
+    def _begin_v2_attempt(self, flow: str) -> str:
+        counts = getattr(self, "_v2_attempt_counts", None)
+        if counts is None:
+            counts = self._v2_attempt_counts = {}
+        number = int(counts.get(flow) or 0) + 1
+        counts[flow] = number
+        return attempt_key(flow, number)
+
+    def _capture_v2_attempt(
+        self,
+        flow: str,
+        attempt_id: str,
+        log: Any,
+        raw_steps: list[dict] | None,
+        *,
+        task_descriptors: list[dict] | None = None,
+        route_catalog: RouteCatalog | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """在流程仍持有回执时收口本尝试证据；收尾不再回读临时组。"""
+
+        steps = canonicalize_steps(
+            flow,
+            attempt_id,
+            raw_steps,
+            task_descriptors=task_descriptors,
+        )
+        pathing_steps = [s for s in steps if s.get("project_kind") == "pathing"]
+        routes = (
+            enrich_route_steps(pathing_steps, catalog=route_catalog)
+            if pathing_steps
+            else []
+        )
+        lines = list(getattr(log, "content", None) or [])
+        events: list[dict] = []
+        diagnostics: dict[str, Any] = {}
+        if getattr(self, "drop_statistics_enabled", False):
+            events, diagnostics = parse_drop_events(
+                lines,
+                flow_id=flow,
+                log_ref=f"{attempt_id}:log",
+                steps=steps,
+            )
+        evidence = {
+            "attempt_id": attempt_id,
+            "log_ref": f"{attempt_id}:log",
+            "steps": steps,
+            "routes": routes,
+            "drop_events": events,
+            "drop_diagnostics": diagnostics,
+            "_log_obj": log,
+        }
+        all_evidence = getattr(self, "_v2_attempt_evidence", None)
+        if all_evidence is None:
+            all_evidence = self._v2_attempt_evidence = {}
+        all_evidence.setdefault(flow, []).append(evidence)
+        return steps, events
+
+    def _snapshot_v2_execution_report(
+        self, log: Any, raw_steps: list[dict] | None = None
+    ) -> list[dict]:
+        """按本轮日志对象幂等保存执行层原始证据，供取消/超时收尾读取。"""
+
+        if not getattr(self, "_flow_v2", False):
+            return []
+        existing = getattr(self, "_last_execution_report", None) or {}
+        if existing.get("log") is log and existing.get("steps") is not None:
+            return list(existing.get("steps") or [])
+        steps = (
+            list(raw_steps)
+            if raw_steps is not None
+            else parse_execution_layer_report(
+                "".join(getattr(log, "content", []) or [])
+            )
+            or []
+        )
+        self._last_execution_report = {"log": log, "steps": steps}
+        return list(steps)
+
+    def _build_v2_run_report(self) -> dict[str, Any]:
+        summary = getattr(self, "_flow_summary", None) or {}
+        started = getattr(self, "user_start_time", None)
+        report = build_run_report(
+            list(summary.get("results") or []),
+            evidence=getattr(self, "_v2_attempt_evidence", None),
+            terminal=getattr(self, "_v2_terminal_state", None),
+            account=str(
+                getattr(getattr(self, "cur_user_item", None), "name", "") or ""
+            ),
+            started_at=started.strftime("%Y-%m-%d %H:%M:%S") if started else "",
+            ended_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            drop_statistics_enabled=bool(
+                getattr(self, "drop_statistics_enabled", False)
+            ),
+        )
+        self._v2_run_report = report
+        return report
+
+    def _build_route_catalog(self) -> RouteCatalog:
+        """登记本次执行层/原生配置实际引用的 ScriptGroup，离线解析路线文件。"""
+
+        root = getattr(self, "script_root_path", None)
+        if root is None:
+            return RouteCatalog()
+        files: list[Path] = []
+        seen: set[str] = set()
+
+        def add(path: Path) -> None:
+            key = str(path).casefold()
+            if key not in seen and path.is_file():
+                seen.add(key)
+                files.append(path)
+
+        for path in list(getattr(self, "_materialized_exec_groups", ()) or ()) + list(
+            getattr(self, "_materialized_script_groups", ()) or ()
+        ):
+            add(Path(path))
+        config_name = str(
+            getattr(self, "launch_config_name", "")
+            or getattr(self, "one_dragon_config", "")
+            or ""
+        )
+        if config_name:
+            config = one_dragon.load_one_dragon(Path(root), config_name)
+            definitions = config.get("TaskDefinitions") or {}
+            for uid in config.get("TaskOrder") or []:
+                name = str(definitions.get(uid) or "")
+                if not name or name in _BGI_BUILTIN_ONE_DRAGON_GROUPS:
+                    continue
+                add(Path(root) / "User" / "ScriptGroup" / f"{name}.json")
+        return RouteCatalog(files, root=root)
+
+    def _collect_route_attempts(self, runs: list[Any]) -> list[dict[str, Any]]:
+        """汇总本次账号运行所有轮次中实际进入执行的地图追踪项目。
+
+        通用分步表为了不把重试重复列给用户，只取一轮；路线专区按“尝试”计数，
+        因而另行遍历全部运行记录，并让同名路线在每个新轮次重新从目录登记首项解析。
+        """
+
+        catalog = self._build_route_catalog()
+        attempts: list[dict[str, Any]] = []
+        for item in runs:
+            catalog.reset_resolution()
+            parsed = parse_execution_layer_report("".join(item.content)) or []
+            # 必须先按本轮实际出现的路线顺序定身份，再并入总尝试表。
+            # 若等所有轮次拼完后再统一解析，同名候选的轮转游标会跨轮错位：
+            # 首轮只跑了 A、重试又跑 A 时，第二个 A 会被误算给同名的 B。
+            attempts.extend(
+                enrich_route_steps(
+                    [step for step in parsed if step.get("project_kind") == "pathing"],
+                    catalog=catalog,
+                )
+            )
+        return attempts
+
+    def _error_screenshot_count(self) -> int:
+        collector = getattr(self, "_error_screenshots", None)
+        return len(collector.records) if collector is not None else 0
+
+    @property
+    def pushable_error_screenshots(self) -> list[ErrorScreenshot]:
+        """仅“保存并推送”模式的截图进入外部通知；仅保存的一律不外发。"""
+
+        collector = getattr(self, "_error_screenshots", None)
+        if collector is None or not collector.should_push:
+            return []
+        return list(collector.records)
+
+    def _resolve_log_file_path(self) -> Path:
+        """构造 BetterGI 当日滚动日志路径（better-genshin-impact{yyyyMMdd}.log）。"""
+        return (
+            self.script_root_path
+            / _BGI_REL_LOG_DIR
+            / f"{_BGI_LOG_FILE_PREFIX}{datetime.now():%Y%m%d}.log"
+        )
+
+    async def _push_dispatch_log(self, line: str) -> None:
+        """向调度台追加流程日志（赋值 script_info.log 会触发 WebSocket 推送）。"""
+
+        await push_dispatch_log(self.script_info, line)
+
+    def _write_one_dragon_config(
+        self, exclude_task_names: list[str] | None = None
+    ) -> None:
+        """独立配置模式下，把组开关应用到一条龙配置并物化到 BGI（槽位 + 前缀配置组）。
+
+        物化的配置组文件路径记录在 ``self._materialized_script_groups``，
+        由 ``_restore_one_dragon_config`` 在结束后删除。
+        ``exclude_task_names`` 用于路径 B：把已改由执行层直连的战斗 4 项从一条龙副本过滤掉。
+        """
+        self._exec_runs_builtin_combat = False
+        self._exec_runs_custom_groups = False
+        self._native_runs_builtin_combat = False
+        self._native_runs_custom_groups = False
+        self._exec_group_scopes = []
+        self._exec_group_profiles = []
+        if not self.use_mas_config:
+            # 原生来源：覆写常规配置开启才接管写入，且写的是 BGI 那份原生配置（非 MAS 槽位）
+            self._write_native_one_dragon(exclude_task_names=exclude_task_names)
+            return
+        party_name = str(self.od_fields.party_name or "")
+        # 路径 B：战斗 4 项由执行层直连，原生一条龙只跑日常 + 自定义组。
+        # 把归执行层负责的战斗组一律从原生副本剔除，使前端开关成为唯一真理源：开 → 执行层
+        # 跑（战斗段）；关（Plan.step.enabled=false）→ 原生也不跑，避免「关了还漏跑」。
+        # **不能按 plan_mode 门控**：全部行都关掉时 plan_mode 为假，那样战斗项会整体落回
+        # 原生副本照跑（2026-09-12 实机排障）。
+        # 归属口径与 build_combat_steps 对齐：队列非空时队列是编排真相源，只剔除「入队且在
+        # Plan 中配过」的战斗组（未入队的孤儿实例执行层也不跑，故留原生副本按 Groups 兜底）；
+        # 队列为空（用户从未维护过可视化队列，Plan/Groups 由开关直接改写）时它不做队列过滤，
+        # 直接接管 Plan 中启用的战斗实例，此时必须整批剔除 Plan 里的战斗组——否则界面已关
+        # 的行仍留在 Groups 里，原生一条龙会照跑（2026-09-23 实机：只开「领取邮件」的用户
+        # 被跑出 5 个任务）。
+        # Plan 里没有实例的战斗组（异常存量/尚未配过）仍留在原生副本：宁可多跑一次，
+        # 也不静默丢掉界面上开着的任务。
+        # 日常 4 项不在战斗集合内，仍按 OneDragon.groups 在原生一条龙启停（单开关已对齐）。
+        _exclude: set[str] = set(exclude_task_names or ())
+        if self.use_execution_layer:
+            if self.one_dragon_queue:
+                _queue_bases = {
+                    base
+                    for q in self.one_dragon_queue
+                    if (base := resolve_base_name(str(q.get("name", ""))))
+                }
+                _exclude |= self.plan_combat_bases & _queue_bases
+            else:
+                _exclude |= set(self.plan_combat_bases)
+        # 执行层接管的自定义项同样从原生副本剔除：它们改由执行层「段」承载
+        # （见下方 build_execution_segments），不剔除会与原生一条龙重复执行。
+        if self.custom_exec_enabled:
+            _exclude |= set(
+                one_dragon_bridge.custom_exec_names(
+                    self.one_dragon_queue, CUSTOM_EXEC_KINDS
+                )
+            )
+        self._materialized_script_groups, execution_queue = (
+            one_dragon.write_user_one_dragon(
+                self.script_root_path,
+                self.script_info.script_id,
+                self.cur_user_item.user_id,
+                self.one_dragon_groups,
+                daily_reward_party_name=str(
+                    self.od_fields.daily_reward_party_name or ""
+                ),
+                party_name=party_name,
+                auto_boss_strategy_name=str(
+                    self.od_fields.auto_boss_strategy_name or ""
+                ),
+                custom_groups=self.one_dragon_custom_groups,
+                manage_custom_groups=self.use_custom_groups,
+                queue=self.one_dragon_queue,
+                exclude_task_names=sorted(_exclude) or None,
+                boss_reward_recognition=True if self.drop_statistics_enabled else None,
+                materialize_custom_groups=not self.custom_exec_enabled,
+                owner=self.config_owner,
+            )
+        )
+        # 执行层「段」：按左栏队列顺序切段并写入 BGI 配置组（战斗段 + 自定义项同批），
+        # 随后由 ``_run_execution_layer`` 用**一次** ``--startGroups <段名...>`` 顺序跑完。
+        self._materialized_exec_groups = []
+        self.exec_group_names = []
+        self._exec_group_profiles = []
+        if self.plan_mode or self.custom_exec_enabled:
+            segments = one_dragon_bridge.build_execution_segments(
+                root_path=self.script_root_path,
+                script_id=self.script_info.script_id,
+                user_id=self.cur_user_item.user_id,
+                queue=execution_queue,
+                plan_steps=self.exec_plan_steps,
+                custom_kinds=CUSTOM_EXEC_KINDS,
+                default_strategy_path=self.default_strategy_path,
+                general_party_name=str(self.od_fields.party_name or "").strip(),
+                owner=self.config_owner,
+                combat_batches=self._build_advanced_combat_batches(),
+            )
+            self._apply_advanced_profiles_to_custom_segments(segments)
+            self._exec_runs_builtin_combat = any(
+                segment.get("scope") == "builtin" for segment in segments
+            )
+            self._exec_runs_custom_groups = any(
+                segment.get("scope") == "custom" for segment in segments
+            )
+            self._materialized_exec_groups = one_dragon_bridge.write_execution_groups(
+                self.script_root_path,
+                self.cur_user_item.user_id,
+                segments,
+            )
+            self.exec_group_names = [
+                str(p.stem) for p in self._materialized_exec_groups
+            ]
+            self._exec_group_scopes = [
+                (str(path.stem), str(segment.get("scope") or "custom"))
+                for path, segment in zip(
+                    self._materialized_exec_groups, segments, strict=True
+                )
+            ]
+            self._exec_group_profiles = [
+                (
+                    str(segment.get("advancedStrategy") or "")
+                    if segment.get("scope") == "builtin"
+                    else ""
+                )
+                for segment in segments
+            ]
+        runtime_slot = one_dragon.load_one_dragon(
+            self.script_root_path, one_dragon.launch_slot_name()
+        )
+        self._native_runs_builtin_combat = bool(
+            set(one_dragon.enabled_one_dragon_task_names(runtime_slot))
+            & one_dragon_bridge.BUILTIN_COMBAT_STEPS
+        )
+        self._native_runs_custom_groups = any(
+            group.get("enabled")
+            for group in one_dragon._custom_groups_from_config(runtime_slot)
+        )
+        # 通用战斗队伍/策略先补写进全局 config.json（秘境/地脉花/幽境危战读取段）；
+        # 优先级：右栏配置 > 顶部通用（通用仅兜底）
+        one_dragon.apply_global_battle_team(self.script_root_path, party_name)
+        one_dragon.apply_global_battle_strategy(
+            self.script_root_path,
+            str(self.od_fields.auto_boss_strategy_name or ""),
+        )
+        # 幽境危战面板设置（刷取战场/树脂策略等）随后物化到 config.json 的
+        # autoStygianOnslaughtConfig 段：右栏 fightTeamName/strategyName 非空时覆盖
+        # 通用值（右栏优先），留空则保留刚补写的通用值（通用兜底）。
+        one_dragon.apply_user_global_stygian_settings(
+            self.script_root_path,
+            self.script_info.script_id,
+            self.cur_user_item.user_id,
+            owner=self.config_owner,
+        )
+        # 秘境刷取配置（领奖树脂/分解圣遗物/奖励识别）：有 owner 副本则物化到
+        # BGI config.json 的 autoDomainConfig/autoArtifactSalvageConfig 段（运行结束还原）
+        if one_dragon.apply_user_global_domain_settings(
+            self.script_root_path,
+            self.script_info.script_id,
+            self.cur_user_item.user_id,
+            owner=self.config_owner,
+        ):
+            logger.info(
+                f"已物化账号 {self.cur_user_item.name} 的秘境刷取配置到全局 config.json"
+            )
+        # 掉落统计：把「启用奖励识别」写进全局 autoDomainConfig 段。必须排在账号副本
+        # 物化**之后**（副本里的值可能是关，先写会被覆盖回 false）；该叶子已含在运行时
+        # 快照集合内，运行结束随队伍/策略一起还原，不留残留。
+        if self.drop_statistics_enabled:
+            one_dragon.apply_global_reward_recognition(self.script_root_path)
+        logger.info(
+            f"已写入账号 {self.cur_user_item.name} 的独立一条龙配置（槽位 "
+            f"{one_dragon.launch_slot_name()}），物化配置组 {len(self._materialized_script_groups)} 个"
+        )
+
+    def _write_native_one_dragon(
+        self, exclude_task_names: list[str] | None = None
+    ) -> None:
+        """原生来源 + 覆写常规配置开启：把面板值写入 BGI **那份原生一条龙配置**。
+
+        不建 MAS 槽位、不物化 ``MAS-`` 前缀配置组（原生配置引用的是用户自己的组）。
+        写入内容留档给 ``_restore_one_dragon_config`` 比对，用于保护运行期间的外部修改。
+        原生来源下执行层被禁用（见 ``use_execution_layer``），故不需要路径 B 的剔除参数。
+        """
+        if self._native_one_dragon_snapshot is None:
+            # 快照阶段没读到原生配置（文件缺失/非法）：本次不接管，避免写出一份空配置
+            return
+        party_name = str(self.od_fields.party_name or "")
+        written = one_dragon.write_native_one_dragon(
+            self.script_root_path,
+            self.one_dragon_config,
+            self.one_dragon_groups,
+            daily_reward_party_name=str(self.od_fields.daily_reward_party_name or ""),
+            party_name=party_name,
+            auto_boss_strategy_name=str(self.od_fields.auto_boss_strategy_name or ""),
+            custom_groups=self.one_dragon_custom_groups,
+            manage_custom_groups=self.use_custom_groups,
+            queue=self.one_dragon_queue,
+            exclude_task_names=exclude_task_names,
+            native_step_settings=plan_steps_to_native_settings(self.plan_combat_steps),
+        )
+        if written is None:
+            return
+        self._native_one_dragon_written = written
+        # 通用战斗队伍/策略与幽境/秘境的全局叶子：与 MAS 槽位路径同口径补写
+        # （原生路径同样读 config.json 这些段），结束由 _restore_one_dragon_config 还原
+        one_dragon.apply_global_battle_team(self.script_root_path, party_name)
+        one_dragon.apply_global_battle_strategy(
+            self.script_root_path,
+            str(self.od_fields.auto_boss_strategy_name or ""),
+        )
+        one_dragon.apply_user_global_stygian_settings(
+            self.script_root_path,
+            self.script_info.script_id,
+            self.cur_user_item.user_id,
+            owner=self.config_owner,
+        )
+        one_dragon.apply_user_global_domain_settings(
+            self.script_root_path,
+            self.script_info.script_id,
+            self.cur_user_item.user_id,
+            owner=self.config_owner,
+        )
+        logger.info(
+            f"已把账号 {self.cur_user_item.name} 的面板值写入一条龙配置"
+            f"「{self.one_dragon_config}」（原生来源 + 覆写常规配置）"
+        )
+
+    def _backup_one_dragon_config(self) -> None:
+        """运行前快照乐观覆盖的全局 config.json 队伍/策略叶子，供结束后还原。
+
+        独立配置模式下 per-user 配置落到 MAS 专属槽位，不写 BGI 同名实配；BGI 那套
+        一条龙文件无需备份。全局 config.json 的队伍/策略叶子（地脉花/幽境危战/秘境读段）
+        仍需运行时临时补写、结束还原，故这里先快照。同时清理上一轮强杀可能残留的
+        前缀物化组（只命中 MAS-{短id}-自定义配置组*，不碰 BGI 本体）。
+
+        原生来源且覆写常规配置开启时改为接管 **BGI 那份原生一条龙配置**：先整份快照，
+        再连同全局叶子一起补写，运行/异常结束由 ``_restore_one_dragon_config`` 还原。
+        """
+        if not self.use_mas_config:
+            if not self.writes_native_config:
+                return
+            self._native_one_dragon_snapshot = one_dragon.read_native_one_dragon(
+                self.script_root_path, self.one_dragon_config
+            )
+            if self._native_one_dragon_snapshot is None:
+                logger.warning(
+                    f"账号 {self.cur_user_item.name} 原生来源覆写常规配置：未找到一条龙配置"
+                    f"「{self.one_dragon_config}」，本次不写入面板值"
+                )
+            self._reseed_global_config = one_dragon.snapshot_global_battle_config(
+                self.script_root_path
+            )
+            return
+        one_dragon.cleanup_leftover_mas_groups(
+            self.script_root_path,
+            self.script_info.script_id,
+            self.cur_user_item.user_id,
+        )
+        # 上一轮被强杀时残留的执行层「段」组一并清理，避免常驻 BGI 配置组列表
+        one_dragon_bridge.cleanup_leftover_execution_groups(
+            self.script_root_path, self.cur_user_item.user_id
+        )
+        self._reseed_global_config = one_dragon.snapshot_global_battle_config(
+            self.script_root_path
+        )
+
+    def _restore_one_dragon_config(self) -> None:
+        """运行/异常结束后还原现场：删除物化配置组文件、还原 config.json 叶子、删槽位。
+
+        仅在「独立配置」模式下生效（非独立模式 MAS 不写槽位/物化文件，绝不触碰
+        BGI 目录）：删除物化的前缀配置组文件与槽位是幂等执行；只有真正接管过全局
+        config.json 队伍/策略叶子（``_reseed_global_config`` 非 None）才还原叶子。
+        各步置空后再次调用即安全，避免 final_task 与 on_crash 相继触发时重复操作。
+        """
+        if not self.use_mas_config:
+            # 原生来源 + 覆写常规配置：只还原本次真正写过的那份原生配置；先在写前比对——运行期间
+            # 被外部改过的配置保留外部改动（与各专项「发现外侧新修改时保护该修改」同口径）
+            if self.writes_native_config:
+                if self._native_one_dragon_written is not None:
+                    native_path = one_dragon.one_dragon_path(
+                        self.script_root_path, self.one_dragon_config
+                    )
+                    current = one_dragon.read_file(native_path)
+                    if current == self._native_one_dragon_written:
+                        if self._native_one_dragon_snapshot is not None:
+                            one_dragon.write_file(
+                                native_path, self._native_one_dragon_snapshot
+                            )
+                    else:
+                        logger.warning(
+                            f"账号 {self.cur_user_item.name} 的一条龙配置在运行期间被外部"
+                            "修改，保留该修改、不做还原"
+                        )
+                if self._reseed_global_config is not None:
+                    one_dragon.restore_global_battle_config(
+                        self.script_root_path, self._reseed_global_config
+                    )
+                self._native_one_dragon_written = None
+                self._native_one_dragon_snapshot = None
+                self._reseed_global_config = None
+            return
+        if getattr(self, "_flow_v2", False) and getattr(
+            self, "_v2_pending_receipts", None
+        ):
+            # 仍有停止/恢复未确认的回执：旧清理逻辑不得抢先删除槽位或恢复全局叶子。
+            logger.warning("三流程仍有未恢复的运行时回执，跳过旧清理逻辑")
+            self._reseed_global_config = None
+            return
+        try:
+            one_dragon.remove_materialized_script_groups(
+                self.script_root_path, self._materialized_script_groups
+            )
+            self._materialized_script_groups = []
+            one_dragon_bridge.remove_execution_groups(
+                self.script_root_path, self._materialized_exec_groups
+            )
+            self._materialized_exec_groups = []
+            one_dragon.remove_one_dragon_slot(
+                self.script_root_path, self.script_info.script_id
+            )
+            if self._reseed_global_config is not None:
+                # 还原全局 config.json 队伍/策略叶子字段（秘境/地脉花/幽境危战读取段）
+                one_dragon.restore_global_battle_config(
+                    self.script_root_path, self._reseed_global_config
+                )
+        finally:
+            self._reseed_global_config = None
+
+    def _native_one_dragon_has_tasks(self) -> bool:
+        """读取本轮要运行的配置，只有有效的启用表可以判定为空任务。"""
+        name = self.launch_config_name
+        try:
+            cfg = one_dragon.load_one_dragon(self.script_root_path, name)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"无法读取一条龙配置「{name}」：{error}") from error
+        flags = cfg.get("TaskEnabledList")
+        if not isinstance(flags, dict) or not all(
+            isinstance(v, bool) for v in flags.values()
+        ):
+            raise ValueError(f"一条龙配置「{name}」缺失或任务启用表无效")
+        return any(flags.values())
+
+    def _execution_batches(self) -> list[tuple[list[str], str]]:
+        """按原队列顺序合并相邻同作用域段。
+
+        内置战斗还按 ``(高级策略, 任务战斗作用域)`` 分批：队伍高级策略最终写的是
+        原生全局 AutoFight/地脉花 fightConfig，而一次 ``--startGroups`` 只启动一个
+        BetterGI 进程，不能让同一进程里的首领/秘境等步骤读到别的队伍配置。
+        自定义组段的策略已经写进各自的组级配置，可继续合并。
+        """
+        batches: list[tuple[list[str], str]] = []
+        profiles = list(getattr(self, "_exec_group_profiles", []))
+        last_profile = ""
+        for index, (group_name, scope) in enumerate(self._exec_group_scopes):
+            profile = (
+                profiles[index] if scope == "builtin" and index < len(profiles) else ""
+            )
+            if (
+                batches
+                and batches[-1][1] == scope
+                and (scope != "builtin" or profile == last_profile)
+            ):
+                batches[-1][0].append(group_name)
+            else:
+                batches.append(([group_name], scope))
+            last_profile = profile
+        return batches
+
+    def _advanced_profile_for_team(
+        self, team_name: str, *, matched: bool = False
+    ) -> str:
+        """战斗实际使用的队伍名 → 高级策略名。
+
+        ``matched=True`` 表示由场景表明确选中了某个自定义队伍行；否则空名、通用队伍
+        自身名称都使用默认高级策略。任务面板显式填写的其他已配置队伍名也可解析到
+        该队伍行的高级策略，使危战/自定义组等没有场景表的入口同样生效。
+        """
+
+        name = str(team_name or "").strip()
+        if not name:
+            return autofight.ADVANCED_STRATEGY_DEFAULT_NAME
+        # 队伍配置总开关关闭时，自定义队伍行不参与选队，也不把其高级策略带入战斗；
+        # 默认策略只作为通用队伍的固定退回项保留。
+        if not getattr(self, "use_teams", False):
+            return autofight.ADVANCED_STRATEGY_DEFAULT_NAME
+        general = str(getattr(self, "od_fields", None).party_name or "").strip()
+        if not matched and name == general:
+            return autofight.ADVANCED_STRATEGY_DEFAULT_NAME
+        for team in getattr(self, "one_dragon_teams", []) or []:
+            if str(team.get("name") or "").strip() != name:
+                continue
+            strategy = autofight.find_advanced_strategy(
+                getattr(self, "advanced_strategies", []),
+                team.get("advancedStrategy"),
+            )
+            return str(strategy.get("name") or autofight.ADVANCED_STRATEGY_DEFAULT_NAME)
+        return autofight.ADVANCED_STRATEGY_DEFAULT_NAME
+
+    def _effective_party_for_step(
+        self, base: str, settings: dict[str, Any]
+    ) -> tuple[str, bool]:
+        """还原本次步骤最终采用的队伍名，并标记是否来自队伍场景命中。"""
+
+        override = str(settings.get(team_resolver.TEAM_OVERRIDE_KEY) or "").strip()
+        if override:
+            return override, True
+        weekday = team_resolver.current_weekday_key()
+        if base == "自动秘境":
+            flag = settings.get("weeklyDomainEnabled")
+            use_weekly = not (flag is False or flag == "false")
+            if not use_weekly:
+                return str(settings.get("partyName") or "").strip(), False
+            weekly = settings.get("weeklyDomain")
+            weekly = weekly if isinstance(weekly, dict) else {}
+            today = weekly.get(weekday)
+            today = today if isinstance(today, dict) else {}
+            default = weekly.get("default")
+            default = default if isinstance(default, dict) else {}
+            return (
+                str(
+                    today.get("partyName")
+                    or default.get("partyName")
+                    or settings.get("partyName")
+                    or ""
+                ).strip(),
+                False,
+            )
+        if base == "自动地脉花":
+            if settings.get("leyLineDailyEnabled") is not False:
+                return str(settings.get("team") or "").strip(), False
+            weekly = settings.get("weeklyLeyLine")
+            weekly = weekly if isinstance(weekly, dict) else {}
+            today = weekly.get(weekday)
+            today = today if isinstance(today, dict) else {}
+            if today.get("run") is not True:
+                return "", False
+            default = weekly.get("default")
+            default = default if isinstance(default, dict) else {}
+            return (
+                str(
+                    today.get("team")
+                    or default.get("team")
+                    or settings.get("team")
+                    or ""
+                ).strip(),
+                False,
+            )
+        if base == "自动首领讨伐":
+            return str(settings.get("teamName") or "").strip(), False
+        if base == "自动幽境危战":
+            return str(settings.get("fightTeamName") or "").strip(), False
+        return "", False
+
+    def _apply_advanced_strategies_to_steps(self) -> None:
+        """为每个启用战斗步骤确定队伍高级策略，并应用任务专属字段。"""
+
+        self.advanced_step_profiles = {}
+        if not getattr(self, "plan_combat_steps", None):
+            return
+        scope_by_base = {
+            "自动秘境": "domain",
+            "自动地脉花": "leyline",
+            "自动首领讨伐": "boss",
+            "自动幽境危战": "stygian",
+        }
+        for step in self.plan_combat_steps:
+            if not isinstance(step, dict):
+                continue
+            base = resolve_base_name(str(step.get("name") or ""))
+            scope = scope_by_base.get(base)
+            if not scope:
+                continue
+            settings = step.get("settings")
+            if not isinstance(settings, dict):
+                settings = {}
+                step["settings"] = settings
+            team_name, matched = self._effective_party_for_step(base, settings)
+            profile_name = self._advanced_profile_for_team(team_name, matched=matched)
+            uid = str(step.get("uid") or "").strip()
+            if uid:
+                self.advanced_step_profiles[uid] = profile_name
+            strategy = autofight.find_advanced_strategy(
+                getattr(self, "advanced_strategies", []), profile_name
+            )
+            task_overrides = autofight.advanced_strategy_task_overrides(strategy, scope)
+            if task_overrides:
+                settings.update(task_overrides)
+                logger.info(
+                    f"队伍高级策略：{base} 步骤 {uid or '?'} 使用「{profile_name}」的任务高级项 "
+                    f"{', '.join(sorted(task_overrides))}"
+                )
+
+    def _build_advanced_combat_batches(
+        self,
+    ) -> list[tuple[str, list[dict[str, Any]]]] | None:
+        """把执行层 Plan 按生效高级策略与任务作用域切成可独立启动的进程批次。"""
+
+        steps = getattr(self, "exec_plan_steps", None) or []
+        if not steps:
+            return None
+        scope_by_base = {
+            "自动秘境": "domain",
+            "自动地脉花": "leyline",
+            "自动首领讨伐": "boss",
+            "自动幽境危战": "stygian",
+        }
+        batches: list[tuple[str, list[dict[str, Any]]]] = []
+        profiles = getattr(self, "advanced_step_profiles", {}) or {}
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            base = resolve_base_name(str(step.get("name") or ""))
+            scope = scope_by_base.get(base, "domain")
+            uid = str(step.get("uid") or "").strip()
+            profile = str(profiles.get(uid, autofight.ADVANCED_STRATEGY_DEFAULT_NAME))
+            strategy = autofight.find_advanced_strategy(
+                getattr(self, "advanced_strategies", []), profile
+            )
+            has_override = bool(
+                autofight.advanced_strategy_raw_values(strategy, scope)
+                or autofight.advanced_strategy_task_overrides(strategy, scope)
+            )
+            # 没有实际覆盖的队伍/任务不拆批，保持原先“四个内置战斗一次跑完”的行为。
+            if not has_override:
+                key = "__none__"
+            # bridge 只负责把该标记带到物化段；\x1f 分隔“策略名 + 作用域”。
+            else:
+                key = f"{profile}\x1f{scope}"
+            if batches and batches[-1][0] == key:
+                batches[-1][1].append(step)
+            else:
+                batches.append((key, [step]))
+        return batches or None
+
+    def _apply_advanced_profiles_to_custom_segments(
+        self, segments: list[dict[str, Any]]
+    ) -> None:
+        """给自定义配置组执行层段应用其实际队伍选中的高级战斗策略。"""
+
+        for segment in segments:
+            if not isinstance(segment, dict) or segment.get("scope") != "custom":
+                continue
+            config = segment.get("config")
+            if not isinstance(config, dict):
+                continue
+            pathing = config.get("pathingConfig")
+            pathing = pathing if isinstance(pathing, dict) else {}
+            party = ""
+            if pathing.get("enabled", True) is not False:
+                party = str(pathing.get("partyName") or "").strip()
+            profile_name = self._advanced_profile_for_team(party, matched=bool(party))
+            strategy = autofight.find_advanced_strategy(
+                getattr(self, "advanced_strategies_explicit", [])
+                or getattr(self, "advanced_strategies", []),
+                profile_name,
+            )
+            updated = autofight.apply_advanced_strategy_to_group(config, strategy)
+            if updated is not config:
+                segment["config"] = updated
+                segment["advancedStrategy"] = profile_name
+                logger.info(
+                    f"队伍高级策略：自定义配置组（队伍：{party or '未指定'}）"
+                    f"应用「{profile_name}」的组级 AutoFight 覆盖"
+                )
+
+    def _apply_team_advanced_stage(
+        self, stage_key: str
+    ) -> dict[tuple[str, ...], tuple[bool, Any]]:
+        """一个内置战斗批次启动前：先叠加共享默认，再叠加该批次的队伍高级策略。"""
+
+        receipt = self._apply_shared_autofight_defaults()
+        origin = self._reseed_global_config
+        if origin is None:
+            return receipt
+        profile_name, separator, scope = stage_key.rpartition("\x1f")
+        if not separator:
+            return receipt
+        strategy = autofight.find_advanced_strategy(
+            getattr(self, "advanced_strategies", []), profile_name
+        )
+        touched = autofight.apply_advanced_strategy_globals(
+            self.script_root_path, strategy, scope, origin=origin
+        )
+        if touched:
+            for leaf in touched:
+                if leaf in origin:
+                    receipt[leaf] = origin[leaf]
+            logger.info(
+                f"队伍高级策略：为 {profile_name} 的 {scope} 战斗阶段写入 "
+                f"{len(touched)} 个 AutoFight 高级字段"
+            )
+        return receipt
+
+    def _advanced_stage_for_groups(self, groups: list[str]) -> str:
+        names = getattr(self, "exec_group_names", []) or []
+        profiles = getattr(self, "_exec_group_profiles", []) or []
+        if not groups or not names:
+            return ""
+        try:
+            index = names.index(groups[0])
+        except ValueError:
+            return ""
+        return str(profiles[index]) if index < len(profiles) else ""
+
+    def _shared_autofight_settings_enabled(self) -> bool:
+        if getattr(self, "_advanced_inheritance_v2", False):
+            # 新模型在创建/迁移默认高级策略时已经把共享默认值折入完整基线，
+            # 运行时不能再以全局层叠加一次：否则会盖过实例自己的增量。
+            return False
+        if not self.use_mas_config:
+            return False
+        defaults = autofight.normalize_shared_defaults(
+            getattr(self.od_fields, "auto_fight_defaults", "{}")
+        )
+        return bool(defaults.get("enabled"))
+
+    def _apply_shared_autofight_defaults(
+        self,
+    ) -> dict[tuple[str, ...], tuple[bool, Any]]:
+        """为内置战斗阶段注入共享默认，返回本次实际注入叶子的原始值回执。"""
+        if not self._shared_autofight_settings_enabled():
+            return {}
+        snapshot = self._reseed_global_config
+        if snapshot is None:
+            return {}
+        receipt: dict[tuple[str, ...], tuple[bool, Any]] = {}
+        if autofight.apply_shared_defaults(
+            self.script_root_path,
+            getattr(self.od_fields, "auto_fight_defaults", "{}"),
+            snapshot=receipt,
+        ):
+            snapshot.update(receipt)
+            logger.info(
+                f"已为账号 {self.cur_user_item.name} 应用共享 AutoFight 高级默认值"
+            )
+        return receipt
+
+    def _restore_shared_autofight_stage(
+        self, receipt: dict[tuple[str, ...], tuple[bool, Any]]
+    ) -> None:
+        """内置战斗阶段结束后立刻撤回本阶段注入，供后续自定义阶段读回原生值。"""
+        if not receipt:
+            return
+        autofight.restore_shared_defaults(self.script_root_path, receipt)
+        if self._reseed_global_config is not None:
+            for leaf in receipt:
+                self._reseed_global_config.pop(leaf, None)
+
+    def _native_one_dragon_task_names(self) -> list[str]:
+        """本次启动的一条龙配置里「启用的一条龙内置任务」名（按 ``TaskOrder`` 顺序）。
+
+        原生进度行 ``一条龙任务执行: X/N`` 只有序号没有任务名，统计通知的分步表要靠这份
+        顺序表才能把序号还原成任务名（见 ``tools.one_dragon_report``）。读配置失败时返回
+        空表——解析器会退回日志行内推断，不能让一条辅助信息拖垮整次通知。
+        """
+        try:
+            cfg = one_dragon.load_one_dragon(
+                self.script_root_path, self.launch_config_name
+            )
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            logger.warning(f"账号 {self.cur_user_item.name} 一条龙任务名读取失败: {e}")
+            return []
+        names = one_dragon.enabled_one_dragon_task_names(cfg)
+        # 留痕：分步表任务名对不上时，先看这行就知道是配置读不到还是顺序表与本次运行不符
+        logger.info(
+            f"账号 {self.cur_user_item.name} 原生一条龙任务名（按配置顺序）: {names}"
+        )
+        return names
+
+    # ───────────────────────── 三流程 v2 FlowRunner ─────────────────────────
+    # 这一分支与旧两阶段运行完全隔离：只读 v2 flows + Plan 实例设置，每流程物化到
+    # 运行时槽位/临时执行层组，普通失败不重试、不换引擎，结束/异常都靠回执恢复现场。
+
+    def _remember_pending_v2_receipt(self, receipt: Any) -> None:
+        pending = getattr(self, "_v2_pending_receipts", None)
+        if pending is None:
+            pending = []
+            self._v2_pending_receipts = pending
+        if not any(item is receipt for item in pending):
+            pending.append(receipt)
+
+    async def _flush_v2_pending_receipts(self) -> list[str]:
+        """在确认 BGI 已退出后重试未完成的回执恢复；返回仍未解决的错误。"""
+
+        pending = list(getattr(self, "_v2_pending_receipts", []) or [])
+        if not pending:
+            return []
+        remaining: list[Any] = []
+        errors: list[str] = []
+        for receipt in pending:
+            try:
+                receipt_errors = receipt.cleanup()
+            except Exception as exc:  # noqa: BLE001 - 清理失败改由调用方阻断后续
+                receipt_errors = [f"重试清理回执异常: {exc}"]
+            errors.extend(receipt_errors)
+            if receipt_errors:
+                remaining.append(receipt)
+        self._v2_pending_receipts = remaining
+        return errors
+
+    def _v2_cleanup_after_stop(
+        self, receipt: Any, *, stop_confirmed: bool
+    ) -> tuple[bool, list[str]]:
+        """停止确认后才恢复回执；停止/恢复未确认时保留回执供后续重试。"""
+
+        if not stop_confirmed:
+            self._remember_pending_v2_receipt(receipt)
+            return False, []
+        errors = receipt.cleanup()
+        if errors:
+            self._remember_pending_v2_receipt(receipt)
+            return False, errors
+        return True, []
+
+    async def _confirm_v2_bgi_stopped(
+        self, *, replay: bool, source: LogRecord | None
+    ) -> bool:
+        """确认 BetterGI 进程已完全退出；取消信号继续向上传播。"""
+
+        try:
+            if replay:
+                async with self._replay_before_stop(source=source):
+                    return bool(await self.kill_managed_process())
+            return bool(await self.kill_managed_process())
+        finally:
+            if (
+                source is not None
+                and getattr(self._replay, "active_source", None) is source
+            ):
+                self._replay.active_source = None
+
+    def _record_v2_cancel_summary(self, summary: Any) -> None:
+        """硬取消穿透状态机时同步留痕已完成流程（随后仍会上抛取消）。"""
+
+        self._flow_summary = summary
+        self.run_complete = False
+        self._v2_cancel_lines = list(summary.get("lines") or [])
+
+    async def _run_account_v2(self) -> None:
+        """三流程 v2 账号运行：活动 → 日常 → 自由，由 flow_runtime 状态机驱动。"""
+
+        if self.flow_config is None:
+            raise RuntimeError("三流程配置尚未准备")
+        self._reset_v2_report_context()
+        ledger_dir = config_source.account_data_dir(
+            self.script_config, self.cur_user_config
+        )
+        ledger = flow_runtime.FlowLedger(Path(ledger_dir) / "flow_runs.json")
+        self._v2_cancel_lines: list[str] = []
+        try:
+            summary = await flow_runtime.run_account_flows(
+                self.flow_config,
+                ledger=ledger,
+                runners={
+                    "daily": self._run_daily_flow_v2,
+                    "free": self._run_free_flow_v2,
+                },
+                now=datetime.now().astimezone(),
+                # 宿主活动日历只读契约与 BGI 原生严格“仅活动”执行器均未就绪：
+                # 活动流程只做安全跳过，不调用任何普通 Auto* 任务。
+                snapshot=None,
+                capabilities=None,
+                is_cancelled=lambda: bool(self.cancelled),
+                on_cancel=self._record_v2_cancel_summary,
+            )
+        except asyncio.CancelledError:
+            # 总时限/外部 task.cancel 导致的硬取消：留痕已完成结果，再继续上抛
+            # 让 asyncio.timeout 能转成 TimeoutError，不能被当成普通用户取消。
+            lines = list(getattr(self, "_v2_cancel_lines", []) or [])
+            for line in lines:
+                with suppress(Exception):
+                    await self._push_dispatch_log(line)
+            with suppress(Exception):
+                await self.script_info.set_log("\n".join(lines))
+            raise
+        self._flow_summary = summary
+        report = self._build_v2_run_report()
+        self.partial_failed_steps = int(report.get("failed_steps_count") or 0)
+        self.warning_steps = int(report.get("warning_steps_count") or 0)
+        results = list(summary.get("results") or [])
+        lines = list(summary.get("lines") or [])
+        for line in lines:
+            await self._push_dispatch_log(line)
+        bad = [
+            r
+            for r in results
+            if isinstance(r, dict)
+            and r.get("status") in ("failed", "partial", "cancelled", "blocked")
+        ]
+        status = str(summary.get("status") or "failed")
+        self.run_complete = status in ("completed", "partial", "skipped")
+        if bad:
+            self.execution_failure_summary = "；".join(
+                flow_runtime.format_flow_result(r) for r in bad
+            )
+            logger.warning(
+                f"账号 {self.cur_user_item.name} 三流程结果："
+                f"{self.execution_failure_summary}"
+            )
+        logger.info(f"账号 {self.cur_user_item.name} 三流程结果：{' | '.join(lines)}")
+        with suppress(Exception):
+            await self.script_info.set_log("\n".join(lines))
+
+    async def _launch_v2_native_once(self, phase: str) -> tuple[bool, bool]:
+        """按 ``launch_config_name`` 启动原生一条龙恰好一次（无自动重试）。
+
+        Returns:
+            ``(launched, success)``。``launched`` 表示是否曾发起 BGI 启动（用于
+            FlowResult.launches 与 resource_possible）；``success`` 只认 BGI 权威
+            收尾标记对应的 ``Success!``。
+        """
+
+        self._v2_launch_started = False
+        if not await self.kill_managed_process():
+            await self.cur_user_item.set_state(status="异常")
+            await self.script_info.set_log(_BGI_UNKILLABLE_HINT)
+            logger.error(
+                f"账号 {self.cur_user_item.name} 无法启动 BetterGI：{_BGI_UNKILLABLE_HINT}"
+            )
+            await self._push_dispatch_log(f"无法启动 BetterGI：{_BGI_UNKILLABLE_HINT}")
+            return False, False
+
+        self.log_start_time = datetime.now().astimezone()
+        record = await self.cur_user_item.add_log_record(
+            self.log_start_time, LogRecord(phase=phase)
+        )
+        self.cur_user_log = record
+        await self.cur_user_item.set_state(status="运行")
+        await self.script_info.set_log("")
+        self._native_error_capture_seen = 0
+        await self._push_dispatch_log(
+            f"启动 BetterGI: startOneDragon {self.launch_config_name}"
+        )
+        logger.info(
+            f"启动 BetterGI 进程: {self.script_exe_path} {' '.join(self.bettergi_args)}"
+        )
+        self.wait_event.clear()
+        point(self, "start_script")
+        # 只要发起 open_process 就按“可能已启动”计一次；异常路径也必须保守标记资源风险。
+        self._v2_launch_started = True
+        try:
+            await self.bettergi_process_manager.open_process(
+                self.script_exe_path,
+                *self.bettergi_args,
+                target_process=self.script_target_process_info,
+                elevated=self._launch_elevated(),
+            )
+            self._replay.started = True
+            self._replay.active_source = self.cur_user_log
+            await asyncio.sleep(1)
+            point(self, "run")
+            await self.log_monitor.start_monitor_file(
+                self._resolve_log_file_path, self.log_start_time
+            )
+            await self._wait_for_bgi_result()
+        finally:
+            with suppress(Exception):
+                await self.log_monitor.stop()
+        success = self.cur_user_log.status == "Success!"
+        point(self, "run", state="succeeded" if success else "failed")
+        if not success:
+            logger.warning(
+                f"账号 {self.cur_user_item.name} - BetterGI 代理异常: "
+                f"{self.cur_user_log.status}"
+            )
+            await self.script_info.set_log(
+                f"{self.cur_user_log.status}\n正在中止相关程序"
+            )
+        # 进程停止/确认由调用方在所有结果路径统一处理（结束日志可能早于进程真正退出，
+        # 不能在进程仍存活、仍可能延迟写盘时恢复运行槽位/全局叶子）。
+        return self._v2_launch_started, success
+
+    def _v2_advanced_global_plan(self) -> tuple[list[tuple[str, str]], list[str]]:
+        """收集日常体力步骤需要写入全局 config.json 的高级策略叶子。
+
+        R1 的日常容器是一个 BGI 进程，不能像旧执行层那样按策略批量分进程切换全局
+        叶子。这里把各实例实际生效的 (策略, 作用域) 原样合并：
+
+        * 仅任务级覆盖已写进 ``exec_plan_steps[].settings``，不需要全局写入；
+        * 同一叶子被不同策略/作用域要求不同值 → 返回冲突，调用方 fail-closed；
+        * 多个互不冲突的作用域（秘境 autoFightConfig / 地脉花 fightConfig）可同时写入，
+          同一进程内所有内嵌体力步骤都生效。
+        """
+
+        scope_by_base = {
+            "自动秘境": "domain",
+            "自动地脉花": "leyline",
+            "自动首领讨伐": "boss",
+            "自动幽境危战": "stygian",
+        }
+        steps = [s for s in (self.exec_plan_steps or []) if isinstance(s, dict)]
+        if not steps:
+            return [], []
+        profiles = getattr(self, "advanced_step_profiles", {}) or {}
+        strategies = getattr(self, "advanced_strategies", []) or []
+        desired: dict[tuple[str, ...], tuple[Any, str]] = {}
+        conflicts: list[str] = []
+        pairs: list[tuple[str, str]] = []
+        for step in steps:
+            base = resolve_base_name(str(step.get("name") or ""))
+            scope = scope_by_base.get(base)
+            if not scope:
+                continue
+            uid = str(step.get("uid") or "").strip()
+            profile = str(profiles.get(uid, autofight.ADVANCED_STRATEGY_DEFAULT_NAME))
+            strategy = autofight.find_advanced_strategy(strategies, profile)
+            leaves = autofight.advanced_strategy_global_leaves(
+                strategy,
+                scope,
+                private_leyline_only=bool(
+                    getattr(self, "_advanced_inheritance_v2", False)
+                ),
+            )
+            if not leaves:
+                continue
+            pair = (profile, scope)
+            if pair not in pairs:
+                pairs.append(pair)
+            for leaf, value in leaves.items():
+                if leaf in desired and desired[leaf][0] != value:
+                    owner, prev = desired[leaf]
+                    conflicts.append(
+                        f"{'.'.join(leaf)}: {owner}={prev!r} 与 {profile}/{base}={value!r} 不一致"
+                    )
+                else:
+                    desired[leaf] = (value, f"{profile}/{base}")
+        return pairs, conflicts
+
+    async def _run_daily_flow_v2(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """日常流程：一次 ``startOneDragon MAS独立配置``，体力作战作为合成组内嵌。"""
+
+        engine = "native_daily_container"
+        attempt_id = self._begin_v2_attempt("daily")
+        steps = list(entry.get("steps") or [])
+        try:
+            pairs, conflicts = self._v2_advanced_global_plan()
+            if conflicts:
+                # 同一全局 AutoFight 叶子被要求不同值：单进程容器无法在步骤间切换，
+                # 不能悄悄只套一套策略。fail-closed，不启动 BGI、不耗任何资源。
+                logger.warning(
+                    "三流程日常容器：高级策略全局叶子冲突，已安全跳过且未启动 "
+                    f"BetterGI：{'；'.join(conflicts)}"
+                )
+                return flow_model.make_flow_result(
+                    "daily",
+                    "failed",
+                    attempt_id=attempt_id,
+                    engine=engine,
+                    reasons=["advanced_strategy_global_conflict"],
+                    warnings=conflicts,
+                )
+            segments = one_dragon_bridge.build_execution_segments(
+                root_path=self.script_root_path,
+                script_id=self.script_info.script_id,
+                user_id=self.cur_user_item.user_id,
+                queue=self.daily_stamina_queue,
+                plan_steps=self.exec_plan_steps,
+                custom_kinds=frozenset(),
+                default_strategy_path=self.default_strategy_path,
+                general_party_name=str(self.od_fields.party_name or "").strip(),
+                owner=self.config_owner,
+                # 单进程容器里全部日常体力步骤作为一个合成组；旧执行层的分进程批次
+                # 仅用于切换全局高级策略叶子，这里改为启动前一次性合并（冲突则拒绝）。
+                combat_batches=None,
+            )
+            native_settings = one_dragon.read_user_one_dragon_settings(
+                self.script_root_path,
+                self.script_info.script_id,
+                self.cur_user_item.user_id,
+                one_dragon.launch_slot_name(),
+                owner=self.config_owner,
+            )
+            run = flow_runner.prepare_daily_run(
+                self.script_root_path,
+                script_id=self.script_info.script_id,
+                user_id=self.cur_user_item.user_id,
+                owner=self.config_owner,
+                daily_steps=steps,
+                stamina_segments=segments,
+                native_settings=native_settings,
+                party_name=str(self.od_fields.party_name or ""),
+                daily_reward_party_name=str(
+                    self.od_fields.daily_reward_party_name or ""
+                ),
+                auto_boss_strategy_name=str(
+                    self.od_fields.auto_boss_strategy_name or ""
+                ),
+                drop_statistics_enabled=bool(self.drop_statistics_enabled),
+            )
+            # 必须在 finally 清理临时组之前读入内存；报告阶段只使用冻结目录。
+            route_catalog = RouteCatalog(
+                run.created_groups, root=self.script_root_path
+            ).freeze()
+        except Exception as exc:
+            logger.opt(exception=True).warning(f"三流程日常容器物化失败: {exc}")
+            return flow_model.make_flow_result(
+                "daily",
+                "failed",
+                attempt_id=attempt_id,
+                engine=engine,
+                reasons=["materialize_failed"],
+                warnings=[f"{type(exc).__name__}: {exc}"],
+            )
+        try:
+            self._v2_daily_task_names = one_dragon.enabled_one_dragon_task_names(
+                one_dragon.load_one_dragon(self.script_root_path, run.slot)
+            )
+            logger.info(f"三流程日常容器 TaskOrder: {' → '.join(run.tasks)}")
+        except Exception as exc:
+            logger.warning(f"读取日常容器任务名失败: {exc}")
+            self._v2_daily_task_names = []
+        cleanup_errors: list[str] = []
+        warnings: list[str] = []
+        success = False
+        error_text = ""
+        cancelled = False
+        stop_confirmed = False
+        cleanup_ok = False
+        previous_log = self.cur_user_log
+        daily_log = None
+        canonical_steps: list[dict[str, Any]] = []
+        try:
+            try:
+                # 共享默认先写、高级策略后写（队伍策略优先）；两者都登记进本流程全局快照。
+                self._reseed_global_config = run.receipt.globals_before
+                self._apply_shared_autofight_defaults()
+                for profile, scope in pairs:
+                    strategy = autofight.find_advanced_strategy(
+                        self.advanced_strategies, profile
+                    )
+                    touched = autofight.apply_advanced_strategy_globals(
+                        self.script_root_path,
+                        strategy,
+                        scope,
+                        origin=self._reseed_global_config,
+                        private_leyline_only=bool(
+                            getattr(self, "_advanced_inheritance_v2", False)
+                        ),
+                    )
+                    if touched:
+                        logger.info(
+                            f"三流程日常容器：高级策略 {profile}/{scope} 写入 "
+                            f"{len(touched)} 个全局 AutoFight 字段"
+                        )
+                _, success = await self._launch_v2_native_once(flow_runner.DAILY_PHASE)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"
+                logger.opt(exception=True).warning(
+                    f"三流程日常容器启动/监控异常: {error_text}"
+                )
+            if self.cur_user_log is not previous_log:
+                daily_log = self.cur_user_log
+            # 在回执清理前收口本尝试的步骤与掉落证据；后续报告只投影这份结果。
+            if daily_log is not None:
+                content = "".join(daily_log.content)
+                if content.strip():
+                    try:
+                        parsed_steps = (
+                            _merge_one_dragon_reports(
+                                parse_one_dragon_report(
+                                    content,
+                                    task_descriptors=run.task_descriptors,
+                                ),
+                                parse_execution_layer_report(content),
+                            )
+                            or []
+                        )
+                        parsed_steps.sort(key=lambda s: int(s.get("log_line", 1 << 30)))
+                        for index, parsed_step in enumerate(parsed_steps, 1):
+                            parsed_step["index"] = index
+                            parsed_step["total"] = len(parsed_steps)
+                        canonical_steps, _ = self._capture_v2_attempt(
+                            "daily",
+                            attempt_id,
+                            daily_log,
+                            parsed_steps,
+                            task_descriptors=run.task_descriptors,
+                            route_catalog=route_catalog,
+                        )
+                    except Exception as exc:
+                        logger.opt(exception=True).warning(
+                            f"日常流程步骤报告生成失败: {type(exc).__name__}: {exc}"
+                        )
+                        warnings.append(
+                            f"步骤报告生成失败：{type(exc).__name__}: {exc}"
+                        )
+            # 首领奖励入账只依赖日志里已确认的领奖记录，不依赖整个容器最终状态：
+            # 即使后续步骤失败/取消，已实际领取的次数也必须累计，不能漏记下一轮仍按旧额度。
+            if daily_log is not None:
+                content = "".join(daily_log.content)
+                if content.strip():
+                    try:
+                        await self._record_boss_claims(content)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    except Exception:
+                        logger.warning("三流程日常容器首领领奖落账异常", exc_info=True)
+            # 成功分支同样先确认进程退出（BGI 结束日志早于进程结束/延迟保存）；
+            # 普通任务失败只要停止+恢复确认成功，就仍允许自由流程继续。
+            # 日常已解析出失败/需关注步骤时，即使 BGI 以 Success! 收尾、后面还要继续
+            # 自由流程，也必须立刻在停止本次 BGI 前请求失败回放：否则等账号收尾再
+            # 请求时，OBS 缓冲里可能只剩后续成功的自由流程画面。
+            daily_abnormal = any(
+                not step.get("ok", True)
+                or bool(str(step.get("warning_text") or "").strip())
+                for step in canonical_steps
+            )
+            if not daily_abnormal and daily_log is not None:
+                daily_abnormal = bool(
+                    _MAS_PLAN_DONE_WITH_FAILURES_RE.search("".join(daily_log.content))
+                )
+            if not daily_abnormal:
+                daily_abnormal = bool(warnings)
+            try:
+                stop_confirmed = await self._confirm_v2_bgi_stopped(
+                    replay=(not success or daily_abnormal) and not cancelled,
+                    source=daily_log,
+                )
+            except asyncio.CancelledError:
+                cancelled = True
+                stop_confirmed = False
+            try:
+                cleanup_ok, cleanup_errors = self._v2_cleanup_after_stop(
+                    run.receipt, stop_confirmed=stop_confirmed
+                )
+            except asyncio.CancelledError:
+                self._remember_pending_v2_receipt(run.receipt)
+                cancelled = True
+        finally:
+            self._reseed_global_config = None
+        if cancelled:
+            raise asyncio.CancelledError()
+        launches = 1 if self._v2_launch_started else 0
+        if cleanup_ok:
+            status = "completed" if success else "failed"
+            reasons = [] if success else ["engine_failed"]
+        else:
+            status = "blocked"
+            reasons = [
+                "bgi_stop_unconfirmed" if not stop_confirmed else "cleanup_failed"
+            ]
+        step_failures = sum(1 for s in canonical_steps if not s.get("ok"))
+        if success and daily_log is not None:
+            if not step_failures:
+                matched = _MAS_PLAN_DONE_WITH_FAILURES_RE.search(
+                    "".join(daily_log.content)
+                )
+                if matched:
+                    step_failures = int(matched.group(1))
+            if step_failures and cleanup_ok:
+                status = "partial"
+                warnings.append(f"{step_failures} 个步骤失败（已跳过继续）")
+        warnings.extend(cleanup_errors)
+        if not stop_confirmed:
+            warnings.append("BetterGI 进程停止未确认，已保留清理回执并阻断后续流程")
+        elif not cleanup_ok:
+            warnings.append("运行时回执恢复失败，已保留回执并阻断后续流程")
+        if error_text:
+            warnings.append(error_text)
+        warnings.extend(step_warning_messages(canonical_steps))
+        return flow_model.make_flow_result(
+            "daily",
+            status,
+            attempt_id=attempt_id,
+            engine=engine,
+            launches=launches,
+            steps=canonical_steps,
+            reasons=reasons,
+            warnings=warnings,
+            resource_possible=bool(launches),
+        )
+
+    async def _run_free_flow_v2(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """自由流程：只排日常之后，独立一次 ``--startGroups``，仅非内置自定义段。"""
+
+        engine = "mas_execution_layer"
+        attempt_id = self._begin_v2_attempt("free")
+        # 在首个 await 前清掉可能由上一账号/上一轮留下的快照引用；否则在启动
+        # 状态写入处被取消时，外层收口会误读上一轮日志为本次证据。
+        self._last_execution_report = None
+        self._exec_launch_started = False
+        self._exec_stop_confirmed = False
+        try:
+            previous_stopped = bool(await self.kill_managed_process())
+        except Exception as exc:  # noqa: BLE001 - 停止未确认必须阻断后续物化
+            logger.opt(exception=True).warning(
+                f"自由流程启动前确认旧 BetterGI 退出异常: {exc}"
+            )
+            previous_stopped = False
+        if not previous_stopped:
+            return flow_model.make_flow_result(
+                "free",
+                "blocked",
+                attempt_id=attempt_id,
+                engine=engine,
+                reasons=["bgi_stop_unconfirmed"],
+                warnings=["旧 BetterGI 进程未确认退出，未物化自由流程"],
+            )
+        try:
+            queue = flow_runner.free_queue(self.flow_config or {})
+            segments = one_dragon_bridge.build_execution_segments(
+                root_path=self.script_root_path,
+                script_id=self.script_info.script_id,
+                user_id=self.cur_user_item.user_id,
+                queue=queue,
+                plan_steps=[],
+                custom_kinds=flow_runner.FREE_EXEC_KINDS,
+                default_strategy_path="",
+                general_party_name=str(self.od_fields.party_name or "").strip(),
+                owner=self.config_owner,
+            )
+            if not segments:
+                return flow_model.make_flow_result(
+                    "free",
+                    "skipped",
+                    attempt_id=attempt_id,
+                    engine=engine,
+                    reasons=["no_runnable_items"],
+                )
+            self._apply_advanced_profiles_to_custom_segments(segments)
+            run = flow_runner.write_free_run(
+                self.script_root_path, self.cur_user_item.user_id, segments
+            )
+            route_catalog = RouteCatalog(
+                run.created_groups, root=self.script_root_path
+            ).freeze()
+        except Exception as exc:
+            logger.opt(exception=True).warning(f"三流程自由流程物化失败: {exc}")
+            return flow_model.make_flow_result(
+                "free",
+                "failed",
+                attempt_id=attempt_id,
+                engine=engine,
+                reasons=["materialize_failed"],
+                warnings=[f"{type(exc).__name__}: {exc}"],
+            )
+        success = False
+        error_text = ""
+        warnings: list[str] = []
+        cancelled = False
+        cleanup_ok = False
+        cleanup_errors: list[str] = []
+        stop_confirmed = False
+        canonical_steps: list[dict[str, Any]] = []
+        try:
+            try:
+                self._exec_runs_custom_groups = True
+                self._exec_runs_builtin_combat = False
+                await self.cur_user_item.set_state(status="运行")
+                success = await self._run_execution_layer(
+                    run.group_names, phase=flow_runner.FREE_PHASE
+                )
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"
+                logger.opt(exception=True).warning(
+                    f"三流程自由流程执行异常: {error_text}"
+                )
+            # 正常返回、执行异常与中途取消共用这一次收口：取消前已写入日志的
+            # 奖励和已完成步骤必须先进入证据，随后才恢复回执并继续传播取消。
+            stored = getattr(self, "_last_execution_report", None) or {}
+            if stored.get("steps") is not None and stored.get("log") is not None:
+                canonical_steps, _ = self._capture_v2_attempt(
+                    "free",
+                    attempt_id,
+                    stored["log"],
+                    list(stored.get("steps") or []),
+                    route_catalog=route_catalog,
+                )
+            # _run_execution_layer 的 finally 已尝试停止并记录确认结果；
+            # 若仍为 False（未执行到 finally 或停止失败），再尝试一次确认。
+            stop_confirmed = bool(getattr(self, "_exec_stop_confirmed", False))
+            if not stop_confirmed:
+                try:
+                    stop_confirmed = bool(await self.kill_managed_process())
+                except asyncio.CancelledError:
+                    cancelled = True
+                    stop_confirmed = False
+                except Exception as exc:  # noqa: BLE001
+                    logger.opt(exception=True).warning(
+                        f"自由流程确认 BetterGI 退出异常: {exc}"
+                    )
+                    stop_confirmed = False
+            try:
+                cleanup_ok, cleanup_errors = self._v2_cleanup_after_stop(
+                    run.receipt, stop_confirmed=stop_confirmed
+                )
+            except asyncio.CancelledError:
+                self._remember_pending_v2_receipt(run.receipt)
+                cancelled = True
+        finally:
+            pass
+        if cancelled:
+            raise asyncio.CancelledError()
+        launches = 1 if self._exec_launch_started else 0
+        if cleanup_ok:
+            status = "completed" if success else "failed"
+            if (
+                success
+                and self.cur_user_log is not None
+                and self.cur_user_log.status != "Success!"
+            ):
+                status = "partial"
+            reasons = [] if success else ["engine_failed"]
+        else:
+            status = "blocked"
+            reasons = [
+                "bgi_stop_unconfirmed" if not stop_confirmed else "cleanup_failed"
+            ]
+        warnings.extend(cleanup_errors)
+        if not stop_confirmed:
+            warnings.append("BetterGI 进程停止未确认，已保留清理回执并阻断后续流程")
+        elif not cleanup_ok:
+            warnings.append("运行时回执恢复失败，已保留回执并阻断后续流程")
+        if error_text:
+            warnings.append(error_text)
+        warnings.extend(step_warning_messages(canonical_steps))
+        return flow_model.make_flow_result(
+            "free",
+            status,
+            attempt_id=attempt_id,
+            engine=engine,
+            launches=launches,
+            steps=canonical_steps,
+            reasons=reasons,
+            warnings=warnings,
+            resource_possible=bool(launches),
+        )
+
+    async def main_logic(self):
+        deadline = asyncio.timeout(self.script_config.run.hard_time_limit * 60)
+        try:
+            async with deadline:
+                await self.run_account()
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            message = (
+                f"运行超过 {self.script_config.run.hard_time_limit:g} 分钟，已终止"
+            )
+            self._mark_v2_terminal_state(
+                "timeout",
+                "account_time_limit",
+                message,
+                status="timeout",
+            )
+            await self.cur_user_item.set_state(status="异常")
+            record = self.cur_user_log
+            if record is None:
+                record = await self.cur_user_item.add_log_record(
+                    datetime.now().astimezone(), LogRecord()
+                )
+            await record.set_state(status=message)
+            await record.append_content(message)
+            await self.script_info.set_log(f"{message}\n正在中止相关程序")
+            logger.warning(message)
+
+    async def run_account(self):
+        await self.prepare_account()
+        self._ready = True
+
+        # 任务前脚本每账号一次，先于游戏更新、切号、执行层与全部重试
+        await self.run_user_scripts_before()
+
+        # 切号与一条龙都会拉起游戏，客户端停在旧版本时只会让整轮任务白跑，
+        # 所以游戏更新仍先于它们执行。
+        if not await ensure_game_updated(
+            self.script_config,
+            self.cur_user_config,
+            on_log=self._push_dispatch_log,
+            should_abort=lambda: task_stopped(self),
+            owner=self,
+        ):
+            message = "游戏更新未完成，已中止任务"
+            self._mark_v2_terminal_state(
+                "pre_flow_failed",
+                "game_update_failed",
+                message,
+                status="failed",
+            )
+            await self.cur_user_item.set_state(status="异常")
+            return
+
+        await self.cur_user_item.set_state(status="运行")
+
+        # 切换账号（单独执行 --startGroups，先于一条龙）
+        if not await self._switch_account():
+            message = "切换账号失败，已中止任务"
+            self._mark_v2_terminal_state(
+                "pre_flow_failed",
+                "account_switch_failed",
+                message,
+                status="failed",
+            )
+            await self.cur_user_item.set_state(status="异常")
+            await self.script_info.set_log(message)
+            logger.error(f"账号 {self.cur_user_item.name} 切换账号失败，中止任务")
+            return
+
+        # 独立配置：先备份现场再写入，结束后 (final_task/on_crash) 还原
+        self._backup_one_dragon_config()
+        # 物化前归档 owner 副本 + 页面字段（运行会把字段物化进副本与 BGI 槽位、
+        # 覆盖副本内容；指纹去重，失败不阻断运行）。备份挂账号池、内容来自 owner
+        # （shared=Default），并标注当次来源供恢复池 tri_state 判跨来源。
+        # 原生来源没有 MAS 配置可归档（mas 池对其为空），BGI 原生配置由 manager.prepare 归档。
+        if self.use_mas_config:
+            with suppress(Exception):
+                archive_mas_runtime_backup(
+                    self.script_info.script_id,
+                    str(self.cur_user_uid),
+                    read_overlay_values(
+                        self.cur_user_config,
+                        self.script_config.shared
+                        if self.config_owner == config_source.DEFAULT_OWNER
+                        else None,
+                    ),
+                    owner=self.config_owner,
+                    base=self.config_base,
+                )
+        if self._flow_v2:
+            # v2：活动（当前安全跳过）→ 日常原生容器（嵌入 MAS 体力组）→ 自由执行层。
+            # 绝不调用旧 _write_one_dragon_config / 两阶段执行；每流程物化与清理由回执负责。
+            await self._run_account_v2()
+            return
+        self._write_one_dragon_config()
+        # 路径 B：执行层按左栏队列顺序分批运行；相邻同作用域段合并，内置战斗段因
+        # 共享 AutoFight 默认的注入边界与自定义段分开进程。失败不再中止任务：日常 4 项（领奖类）
+        # 与执行层无依赖，仍由随后的一条龙承接，避免执行层异常连坐吞掉日常收益
+        # （2026-09-08 用户决策：记录警告但继续）。
+        # 共享 AutoFight 默认值会改全局 config.json，只在「实际运行内置战斗」的阶段
+        # 临时注入并在进入后续自定义阶段前撤回；纯自定义阶段不注入。
+        exec_ok = True
+        exec_batches = self._execution_batches()
+        if exec_batches:
+            for batch_groups, scope in exec_batches:
+                if scope == "builtin":
+                    stage_key = self._advanced_stage_for_groups(batch_groups)
+                    receipt = self._apply_team_advanced_stage(stage_key)
+                else:
+                    receipt = {}
+                try:
+                    batch_ok = await self._run_execution_layer(batch_groups)
+                finally:
+                    self._restore_shared_autofight_stage(receipt)
+                if not batch_ok:
+                    batch_failure = self.cur_user_log.status
+                    if exec_ok:
+                        self.execution_failure_summary = batch_failure
+                    exec_ok = False
+                    logger.warning(
+                        f"账号 {self.cur_user_item.name} 执行层批次失败：{batch_failure}"
+                    )
+            point(
+                self,
+                "special",
+                state="succeeded" if exec_ok else "failed",
+                key="execution_groups",
+            )
+            if not exec_ok:
+                await self.script_info.set_log(
+                    f"{self.execution_failure_summary}\n执行层失败，继续执行一条龙日常"
+                )
+                logger.warning(
+                    f"账号 {self.cur_user_item.name} {self.execution_failure_summary}，"
+                    f"记录警告并继续一条龙日常"
+                )
+
+        # 原生一条龙（阶段2）无启用任务：不再启动 BetterGI，避免空一条龙进程不退出导致任务挂死。
+        # 路径 B 下战斗/自定义组已被剔除，若日常也都关，启用任务数即为 0。
+        if not self._native_one_dragon_has_tasks():
+            if exec_ok:
+                # 执行层已完成，原生一条龙无活可干：整体视为成功，直接收尾
+                self.run_complete = True
+                await self.script_info.set_log(
+                    "执行层已完成；原生一条龙无启用任务，跳过阶段2"
+                )
+            else:
+                await self.script_info.set_log(
+                    f"{self.execution_failure_summary}\n一条龙无启用任务，跳过"
+                )
+            logger.info(
+                f"账号 {self.cur_user_item.name} 原生一条龙无启用任务，跳过 BetterGI 启动"
+            )
+            return
+
+        # 启动原生一条龙前先确认没有杀不掉的旧实例：BGI 单实例下带参启动会被已有实例吞掉，
+        # 表现为「一直卡住、游戏不启动」；而 wait_event 只在收到日志时才会被唤醒，一行日志
+        # 都没有时会无限等下去（2026-09-15 实机排障）。
+        if not await self.kill_managed_process():
+            await self.cur_user_item.set_state(status="异常")
+            await self.script_info.set_log(
+                f"{self.execution_failure_summary}\n{_BGI_UNKILLABLE_HINT}"
+                if self.execution_failure_summary
+                else _BGI_UNKILLABLE_HINT
+            )
+            logger.error(
+                f"账号 {self.cur_user_item.name} 无法启动 BetterGI：{_BGI_UNKILLABLE_HINT}"
+            )
+            await self._push_dispatch_log(f"无法启动 BetterGI：{_BGI_UNKILLABLE_HINT}")
+            return
+
+        # 原生来源的全局共享默认不接管；MAS 来源的原生阶段若仅运行内置战斗组，则在
+        # 进入一条龙前注入（结束由 _restore_one_dragon_config 精确还原）。原生阶段
+        # 同时带着自定义配置组时无法把全局改写隔离到单个任务，保守跳过并留痕。
+        if self._native_runs_builtin_combat:
+            if self._native_runs_custom_groups:
+                logger.warning(
+                    "共享 AutoFight 默认值未应用于原生一条龙阶段：本次同时运行内置战斗组"
+                    "与自定义配置组，避免全局覆盖影响继承原生设置的自定义路线"
+                )
+            else:
+                self._apply_shared_autofight_defaults()
+
+        run_limit = int(self.script_config.run.run_times_limit)
+        for i in range(run_limit):
+            if self.run_complete:
+                break
+            begin_attempt(self, i + 1)
+            self._replay.started = False
+            logger.info(
+                f"账号 {self.cur_user_item.name} - 尝试次数: {i + 1}/{run_limit}"
+            )
+            await self.cur_user_item.set_state(status="运行")
+            self.log_start_time = datetime.now().astimezone()
+            await self.cur_user_item.add_log_record(
+                self.log_start_time, LogRecord(phase="一条龙")
+            )
+            self.cur_user_log = self.cur_user_item.log_record[self.log_start_time]
+            await self.script_info.set_log("")
+            self._native_error_capture_seen = 0
+
+            # 重试前同样确认没有杀不掉的旧实例：BGI 单实例下带参启动会被它吞掉，重试毫无意义
+            # （2026-09-15 实机：3 次重试全打在同一个无法终止的实例上）
+            if not await self.kill_managed_process():
+                await self.cur_user_item.set_state(status="异常")
+                await self.cur_user_log.set_state(status=_BGI_UNKILLABLE_HINT)
+                await self.script_info.set_log(
+                    f"{self.execution_failure_summary}\n{_BGI_UNKILLABLE_HINT}"
+                    if self.execution_failure_summary
+                    else _BGI_UNKILLABLE_HINT
+                )
+                logger.error(
+                    f"账号 {self.cur_user_item.name} 无法启动 BetterGI：{_BGI_UNKILLABLE_HINT}"
+                )
+                await self._push_dispatch_log(
+                    f"无法启动 BetterGI：{_BGI_UNKILLABLE_HINT}"
+                )
+                return
+
+            await self._push_dispatch_log(
+                f"启动 BetterGI: startOneDragon {self.launch_config_name}"
+            )
+            logger.info(
+                f"启动 BetterGI 进程: {self.script_exe_path} "
+                f"{' '.join(self.bettergi_args)}"
+            )
+
+            self.wait_event.clear()
+            point(self, "start_script")
+            await self.bettergi_process_manager.open_process(
+                self.script_exe_path,
+                *self.bettergi_args,
+                target_process=self.script_target_process_info,
+                elevated=self._launch_elevated(),
+            )
+            self._replay.started = True
+            self._replay.active_source = self.cur_user_log
+
+            # 启动日志监控（文件日志）
+            # 传入可调用对象让监控器按日期滚动日志跨零点自动切换新文件，
+            # 避免固定路径在午夜后读不到新日志行而误判超时
+            await asyncio.sleep(1)
+            point(self, "run")
+            await self.log_monitor.start_monitor_file(
+                self._resolve_log_file_path, self.log_start_time
+            )
+
+            await self._wait_for_bgi_result()
+            await self.log_monitor.stop()
+
+            point(
+                self,
+                "run",
+                state="succeeded"
+                if self.cur_user_log.status == "Success!"
+                else "failed",
+            )
+            if self.cur_user_log.status == "Success!":
+                self.run_complete = True
+                await self.script_info.set_log(
+                    "检测到 BetterGI 已完成任务\n正在等待 BetterGI 自行退出"
+                )
+                await asyncio.sleep(3)
+                break
+
+            logger.warning(
+                f"账号 {self.cur_user_item.name} - BetterGI 代理异常: "
+                f"{self.cur_user_log.status}"
+            )
+            await self.script_info.set_log(
+                f"{self.cur_user_log.status}\n正在中止相关程序"
+            )
+            async with self._replay_before_stop(
+                final=i + 1 == run_limit, source=self.cur_user_log
+            ):
+                try:
+                    await self.kill_managed_process()
+                finally:
+                    if (
+                        getattr(self._replay, "active_source", None)
+                        is self.cur_user_log
+                    ):
+                        self._replay.active_source = None
+            try:
+                await Notify.send_notice(
+                    LocalNotice(
+                        title="BetterGI 自动代理出现异常！",
+                        message=f"账号 {self.cur_user_item.name} 的自动代理出现一次异常",
+                        ticker=f"{self.cur_user_item.name}的自动代理出现异常",
+                        duration_seconds=3,
+                    )
+                )
+            except Exception:
+                pass
+            if i + 1 < run_limit:
+                await self.script_info.append_log(
+                    f"\n将在稍后重试 ({i + 1}/{run_limit})"
+                )
+                await asyncio.sleep(10)
+
+        # 原生日志和等待退出提示会替换调度正文，结束后补回执行层失败摘要。
+        if self.execution_failure_summary:
+            await self._push_dispatch_log(self.execution_failure_summary)
+
+    def _sanitize_plan_strategies(self) -> None:
+        """失效 Plan 策略回退通用策略；显式填值也覆盖原生配置中的旧名称。"""
+        invalid: set[str] = set()
+        self._walk_plan_strategies(self.plan_combat_steps, invalid, resolve=False)
+        if invalid:
+            logger.warning(
+                "以下战斗策略在 BGI 的 User/AutoFight 中不可用，本次改为跟随通用策略: "
+                + "、".join(sorted(invalid))
+            )
+
+    def _walk_plan_strategies(
+        self, steps: list[dict[str, Any]], invalid: set[str], *, resolve: bool
+    ) -> None:
+        """按步骤处理策略字段：失效名回退通用策略，执行副本按上游契约转换。
+
+        **地脉花例外**：它的 Param 只吃无扩展名策略名（见 ``_walk_strategy_fields``），
+        即使 ``resolve`` 为真也保留名称，否则 BGI 会拿到 ``.../foo.txt`` 再拼后缀。
+        """
+        for step in steps or []:
+            if not isinstance(step, dict):
+                continue
+            settings = step.get("settings")
+            if not isinstance(settings, dict):
+                continue
+            is_ley_line = resolve_base_name(str(step.get("name", ""))) == "自动地脉花"
+            self._walk_strategy_fields(
+                settings,
+                invalid,
+                resolve=resolve and not is_ley_line,
+                name_only=resolve and is_ley_line,
+            )
+
+    def _walk_strategy_fields(
+        self,
+        node: object,
+        invalid: set[str],
+        *,
+        resolve: bool,
+        name_only: bool = False,
+    ) -> None:
+        """失效名回退通用策略，执行层分为真实路径与地脉花无扩展名名称。
+
+        秘境/幽境/首领由执行层直传真实路径（BGI 会把策略名硬拼 ".txt"）；地脉花不能
+        直传路径——``AutoLeyLineOutcropTask`` 把策略名交给 ``AutoFightParam`` 的
+        ``ResolveStrategyPath``，契约是「相对 ``User/AutoFight`` 的无扩展名名称」，
+        由 BGI 依次追加 ``.json`` / ``.txt``，传路径会被查成 ``foo.txt.txt``。
+        """
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(value, str) and "strategy" in str(key).lower():
+                    name = value.strip()
+                    if not name:
+                        continue
+                    if not one_dragon.strategy_file_exists(self.script_root_path, name):
+                        invalid.add(name)
+                        if key == "masStrategyOverride":
+                            # 队伍策略失效时仍可沿用当前步骤或周表的有效选择。
+                            node[key] = ""
+                            continue
+                        # 置空会被 plan_steps_to_native_settings 的「只收非空值」跳过，
+                        # 原生配置里的旧策略名会残留、BGI 继续尝试加载已删除文件。改为
+                        # 显式写回用户的通用策略，未配置或已失效时才用内置默认。
+                        name = str(self.od_fields.auto_boss_strategy_name or "").strip()
+                        if not name or not one_dragon.strategy_file_exists(
+                            self.script_root_path, name
+                        ):
+                            name = one_dragon.DEFAULT_COMBAT_STRATEGY
+                        node[key] = name
+                    if resolve:
+                        path = one_dragon.resolve_combat_strategy_path(
+                            self.script_root_path, name
+                        )
+                        if path:
+                            node[key] = path
+                    elif name_only:
+                        canonical = one_dragon.resolve_combat_strategy_name(
+                            self.script_root_path, name
+                        )
+                        if canonical:
+                            node[key] = canonical
+                    continue
+                self._walk_strategy_fields(
+                    value, invalid, resolve=resolve, name_only=name_only
+                )
+        elif isinstance(node, list):
+            for item in node:
+                self._walk_strategy_fields(
+                    item, invalid, resolve=resolve, name_only=name_only
+                )
+
+    async def _apply_boss_claim_limits(self) -> None:
+        """把「累计成功领奖上限」应用到本轮首领步骤。
+
+        与原生 BGI ``OneDragonTaskItem`` 同语义：
+        - 仅「指定讨伐次数 + 上限 > 0」时生效，树脂耗尽模式完全不介入；
+        - 本轮次数截断为 ``min(讨伐次数, 上限 - 已累计)``；
+        - 剩余额度 <= 0 时标记跳过（main.js 打 ``MAS_STEP_SKIP_LIMIT``）。
+
+        **只改运行期副本**（``plan_combat_steps`` / 之后深拷贝出的 ``exec_plan_steps``），
+        不回写 per-user 副本，避免把截断值沉淀成用户原值。执行层未启用时仅提示不生效。
+        """
+
+        self._boss_claim_limited_uids = set()
+        self._boss_limit_skipped = []
+        steps = [
+            step
+            for step in self.plan_combat_steps
+            if resolve_base_name(str(step.get("name", ""))) == "自动首领讨伐"
+        ]
+        if not steps:
+            return
+
+        # 累计领奖次数是**账号私有**字段：即使任务字段来自共享配置，计数也按账号读写
+        counts = boss_claim.decode_claim_counts(
+            self.cur_user_config.one_dragon.boss_claim_counts
+        )
+        self._boss_claim_counts = counts
+
+        for step in steps:
+            settings = step.get("settings")
+            if not isinstance(settings, dict):
+                settings = {}
+                step["settings"] = settings
+            if not _plan_bool(settings.get("specifyRunCount")):
+                continue
+            try:
+                limit = int(settings.get("totalRunCountLimit") or 0)
+            except (TypeError, ValueError):
+                limit = 0
+            if limit <= 0:
+                continue
+            name = str(step.get("name") or "自动首领讨伐")
+            if not self.use_execution_layer:
+                # 非执行层路径由 BGI 原生任务列表执行（P1 才接入 seed/readback）。
+                # 这里提示一次，避免用户以为上限已生效。
+                logger.warning(
+                    f"{name}：累计成功领奖上限 {limit} 仅在直连执行层生效，"
+                    "当前未启用执行层（UseExecutionLayer=False），本次忽略"
+                )
+                await self._push_dispatch_log(
+                    f"{name}：累计领奖上限仅在执行层生效，当前未启用执行层，本次忽略"
+                )
+                return
+
+            uid = str(step.get("uid") or "")
+            done = counts.get(uid, 0) if uid else 0
+            remaining = max(0, limit - done)
+            if remaining <= 0:
+                settings["bossClaimLimitReached"] = True
+                self._boss_limit_skipped.append(name)
+                logger.info(f"{name}：累计成功领奖已达上限（{done}/{limit}），本次跳过")
+                await self._push_dispatch_log(
+                    f"{name}：累计成功领奖已达上限（{done}/{limit}），本次跳过"
+                )
+                continue
+
+            try:
+                run_count = int(settings.get("runCount") or 1)
+            except (TypeError, ValueError):
+                run_count = 1
+            effective = max(1, min(run_count, remaining))
+            if effective != run_count:
+                logger.info(
+                    f"{name}：累计剩余额度 {remaining}，本轮讨伐次数 {run_count} → {effective}"
+                )
+            settings["runCount"] = effective
+            settings["bossClaimLimitRemaining"] = remaining
+            # 计数依赖「本轮奖励识别结果」日志；上限开启时强制打开，避免用户关掉后无法计数。
+            settings["rewardRecognitionEnabled"] = True
+            if uid:
+                self._boss_claim_limited_uids.add(uid)
+
+    async def _record_boss_claims(self, content: str) -> None:
+        """从本次执行层日志还原成功领奖次数并累加到账号状态（同一实例只记一次）。"""
+
+        if self._boss_claims_recorded:
+            return
+        self._boss_claims_recorded = True
+        if not self._boss_claim_limited_uids:
+            return
+
+        found = boss_claim.collect_boss_claims(content)
+        if not found:
+            logger.warning(
+                "首领讨伐累计领奖：日志中未解析到「本轮奖励识别结果」，本次不计入累计"
+            )
+            return
+
+        counts = dict(self._boss_claim_counts or {})
+        gained_any = False
+        details: list[str] = []
+        for uid in sorted(self._boss_claim_limited_uids):
+            gained = int(found.get(uid, 0))
+            if gained <= 0:
+                continue
+            counts[uid] = counts.get(uid, 0) + gained
+            gained_any = True
+            details.append(f"{uid}+{gained}")
+        if not gained_any:
+            return
+
+        # 计数写账号私有字段（共享配置不承载累计领奖次数，避免串号）
+        self.cur_user_config.one_dragon.boss_claim_counts = (
+            boss_claim.encode_claim_counts(counts)
+        )
+        self._boss_claim_counts = counts
+        await self.cur_user_config.commit()
+        message = "首领讨伐累计成功领奖 +" + "、".join(details)
+        logger.info(message)
+        await self._push_dispatch_log(message)
+
+    def _build_exec_plan_steps(self) -> None:
+        """生成执行层 Plan 副本：有效策略名解析成绝对路径，并算出通用策略兜底路径。
+
+        **必须在 ``team_resolver.apply_teams_to_steps`` 写回 ``masTeamOverride`` /
+        ``masStrategyOverride`` 之后调用**：副本是深拷贝，早于写回会让队伍配置的选队与
+        策略结果整体丢失。策略名换成绝对路径是为了让 main.js 直传——BGI 的
+        ``setCombatStrategyPath`` 会把名字硬拼成 ".txt"，JSON 策略会因此失效。地脉花除
+        外：它的策略仍是无扩展名名称，由 BGI 自己按 ``.json`` → ``.txt`` 解析。
+        """
+        self.exec_plan_steps = copy.deepcopy(self.plan_combat_steps)
+        self._walk_plan_strategies(self.exec_plan_steps, set(), resolve=True)
+        # 顶部「通用战斗策略」同样解析成绝对路径：秘境/幽境/首领步骤级留空时由 main.js
+        # 兜底直传；地脉花不吃路径，留空时由 main.js 读全局叶子的名称。
+        self.default_strategy_path = (
+            one_dragon.resolve_combat_strategy_path(
+                self.script_root_path,
+                str(self.od_fields.auto_boss_strategy_name or ""),
+            )
+            or ""
+        )
+
+    def _launch_elevated(self) -> bool:
+        """是否用 ``runas`` 提权启动 BetterGI（恒为 False）。
+
+        ``ProcessManager.open_process(elevated=True)`` 走 ShellExecute runas，启动后的
+        BGI 是高完整性进程：未提权的 MAS 既不能 ``OpenProcess`` 把它登记进任务 Job
+        （实测 ``(5, 'OpenProcess', '拒绝访问')``），也不能可靠终止它。唯一可行的做法是
+        让 BGI 继承 MAS 权限——MAS 以管理员运行时子进程自然也是管理员；MAS 未提权时
+        以普通权限启动，并在 ``prepare_account`` 提示用户。
+        """
+
+        return False
+
+    async def _run_execution_layer(
+        self, group_names: list[str] | None = None, *, phase: str = "执行层"
+    ) -> bool:
+        """路径 B：用 ``--startGroups <段名...>`` 运行一个作用域批次，返回是否成功。
+
+        各「段」由 ``one_dragon_bridge.build_execution_segments`` 按左栏队列顺序切分，并在
+        ``_write_one_dragon_config`` 里物化。纯内置/纯自定义（或相邻同作用域）段共用一次
+        BGI 进程；混排时由 ``run_account`` 按作用域分批，只为内置战斗阶段临时注入共享
+        AutoFight 默认，随后在自定义批次启动前还原，确保执行顺序不变且全局覆盖不串用。
+
+        成功 = **所有段**都打印「配置组 "<名>" 执行结束」；失败 = 执行配置组任务时失败 /
+        任务启动失败 / [FTL] / MAS_PLAN_FAIL；进程提前退出亦判失败。
+
+        另有两条与「步骤跳过」相关的口径：
+        - ``MAS_STEP_FAIL``（运行期异常）：只统计数量，不判负（单步跳过继续，见下方注释）；
+        - ``MAS_STEP_MISSING_CONFIG``（右栏必填项未填）：判负并提示具体原因——该步根本没
+          进 BGI，若仍判成功，用户会看到「一条龙直接完成」而任务实际没跑。
+        """
+        self._exec_launch_started = False
+        self._exec_stop_confirmed = False
+        self._last_execution_report = None
+        group_names = list(
+            self.exec_group_names if group_names is None else group_names
+        )
+        if not group_names:
+            # 没有需要接管的段 = 本次没有执行层任务要跑，不建记录
+            self._exec_stop_confirmed = True
+            return True
+
+        # 执行层是一次真实运行，必须留下 log_record：否则本账号这次运行在 MAS 侧没有
+        # 任何记录（结果列落到「未开始运行」、不写历史日志、不发统计通知、分步报告与
+        # 掉落统计无数据可解析）。原生一条龙随后会另开一条记录，结果形如「执行层 | 一条龙」。
+        exec_log = LogRecord(phase=phase)
+        self.log_start_time = datetime.now().astimezone()
+        exec_log = await self.cur_user_item.add_log_record(
+            self.log_start_time, exec_log
+        )
+        # 同步为「当前记录」：on_crash 与收尾的「运行异常」通知都读 self.cur_user_log
+        self.cur_user_log = exec_log
+
+        await self._push_dispatch_log(
+            f"开始执行层: --startGroups {' '.join(group_names)}"
+        )
+        logger.info(
+            f"账号 {self.cur_user_item.name} 启动 BetterGI 执行层: "
+            f"{self.script_exe_path} --startGroups {' '.join(group_names)}"
+        )
+
+        # 杀旧进程，保证单实例下 --startGroups 由新进程执行。杀不掉必须中止：否则新进程的
+        # 参数会被那个旧实例吞掉，执行层永远等不到结束标记，只能干等到空闲超时（2026-09-15 实机）
+        if not await self.kill_managed_process():
+            failure_reason = _BGI_UNKILLABLE_HINT
+            await exec_log.set_state(status=failure_reason)
+            logger.error(
+                f"账号 {self.cur_user_item.name} 执行层未启动：{failure_reason}"
+            )
+            await self._push_dispatch_log(f"执行层未启动：{failure_reason}")
+            await self._capture_error_screenshot(f"执行层未启动：{failure_reason}")
+            return False
+
+        result: dict[str, bool] = {"success": False, "started": False}
+        screenshots_before = self._error_screenshot_count()
+        done_event = asyncio.Event()
+        done_groups: set[str] = set()
+        # [ERR]/任务执行异常 是 TaskRunner 在每个子任务 catch 里打印的「任务级」可恢复异常，
+        # BGI 捕获后不 rethrow、跳过该步继续跑后续项，配置组仍能到达"执行结束"。若把它们当 fatal，
+        # 会在 BGI 还想继续时强杀（见 _BGI_BUILTIN_FATAL 注释）。仅保留真正致命的标记。
+        fail_markers = (
+            "执行配置组任务时失败",
+            "任务启动失败",
+            "[FTL]",
+            # 执行层 JS 脚本整体失败标记（MAS_PLAN_FAIL 抛异常后 BGI 仍会打印
+            # 「配置组 ... 执行结束」，仅靠 done_marker 会把失败误判为成功）
+            "MAS_PLAN_FAIL",
+            # 注：MAS_STEP_FAIL 不再作为致命标记——执行层已改为单步失败跳过并继续，
+            # 仅统计数量，最终按整体是否完成判定成败（2026-09-09 用户决策）。
+        )
+
+        step_failed = 0
+        # 失败并已被跳过的步数（取 main.js 收尾的汇总标记，比逐行计数更可靠）
+        partial_failed = 0
+        # 必填配置缺失的步骤（用户可读原因）：与 step_failed 不同，它会让本次执行层判负
+        missing_config: list[str] = []
+        # 失败原因，收尾时写入 exec_log.status；成功统一为项目契约 "Success!"
+        failure_reason = "执行层未正常结束"
+
+        last_activity = time.monotonic()
+        seen_lines = 0
+
+        async def on_log(log_content: list[str], latest_time: datetime) -> None:
+            nonlocal last_activity, seen_lines, step_failed, partial_failed, done_groups
+            nonlocal failure_reason
+            # LogMonitor 累计日志行，文件轮转时也保留；空回调不代表还有输出。
+            new_lines: list[str] = []
+            if len(log_content) > seen_lines:
+                new_lines = log_content[seen_lines:]
+                seen_lines = len(log_content)
+                last_activity = time.monotonic()
+            # 报错截图必须在进程被结束前按增量日志触发，不能等收尾解析分步表。
+            await self._capture_error_signals(new_lines)
+            log = "".join(log_content)
+            # 与原生一条龙的 check_log 同构：把执行层日志写进本次运行记录，
+            # 历史日志、统计通知与掉落统计都从这条记录取数据
+            await exec_log.set_state(content=log_content)
+            # 单步失败只统计（执行层会跳过继续），不据此判负；另外取 main.js 收尾的
+            # 汇总标记（失败且已跳过的步数），用于把状态改成「部分失败」
+            step_failed = log.count("MAS_STEP_FAIL")
+            if (pm := _MAS_PLAN_DONE_WITH_FAILURES_RE.search(log)) is not None:
+                partial_failed = int(pm.group(1))
+            for reason in _missing_config_reasons(log):
+                if reason not in missing_config:
+                    missing_config.append(reason)
+            for name in group_names:
+                if f'配置组 "{name}" 执行结束' in log:
+                    done_groups.add(name)
+            if any(m in log for m in fail_markers):
+                result["success"] = False
+                failure_reason = "执行层失败（命中致命日志）"
+                done_event.set()
+            elif done_groups >= set(group_names):
+                # 必填配置缺失 → 判负：该步被跳过、任务没跑，若还判成功用户无从得知
+                result["success"] = not missing_config
+                if missing_config:
+                    failure_reason = "执行层失败：有任务因必填配置缺失未执行"
+                done_event.set()
+            elif result["started"] and not await self._bgi_alive():
+                # 按进程名判定：BGI 自提权重启换 PID 不代表执行层已死
+                failure_reason = "执行层进程在结束标记前退出"
+                done_event.set()
+
+        monitor = LogMonitor(self.log_time_range, self.log_time_format, on_log)
+
+        cancelled = False
+        try:
+            point(self, "start_script")
+            self._exec_launch_started = True
+            await self.bettergi_process_manager.open_process(
+                self.script_exe_path,
+                "--startGroups",
+                *group_names,
+                target_process=self.script_target_process_info,
+                elevated=self._launch_elevated(),
+            )
+            self._replay.started = True
+            self._replay.active_source = exec_log
+            result["started"] = True
+            await asyncio.sleep(1)
+            point(self, "run")
+            await monitor.start_monitor_file(
+                self._resolve_log_file_path, datetime.now()
+            )
+            # 空闲超时循环：日志每次输出即续期，仅当日志静默超过 idle 阈值
+            # （BGI 卡死）才终止，不设总时长上限。旧实现为固定 900s 墙钟，
+            # 多实例执行层总耗时 20+ 分钟会被误杀（2026-09-08 实机排障：
+            # 7 步在 14 分钟处被砍，末位步骤未执行）。
+            while not done_event.is_set():
+                try:
+                    await asyncio.wait_for(done_event.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                if done_event.is_set():
+                    break
+                # 已启动却查不到被跟踪的进程：可能是参数被旧单实例吞掉（新进程秒退），
+                # 也可能是 BGI 自行提权重启导致 PID 变了——按进程名复核，确实一个都不剩
+                # 才判失败，避免把「自重启」误判成退出。
+                if result["started"] and not await self._bgi_alive():
+                    failure_reason = "执行层进程在结束标记前退出"
+                    done_event.set()
+                    break
+                # 仅按空闲阈值判定卡死（日志持续输出即一直等，不设总时长上限）
+                if (
+                    time.monotonic() - last_activity
+                    >= _BGI_PLAN_COMBAT_IDLE_TIMEOUT_SECONDS
+                ):
+                    result["success"] = False
+                    failure_reason = (
+                        "执行层空闲超时"
+                        f"（{_BGI_PLAN_COMBAT_IDLE_TIMEOUT_SECONDS}s 无日志输出）"
+                    )
+                    logger.warning(
+                        f"账号 {self.cur_user_item.name} 执行层空闲超时"
+                        f"（{_BGI_PLAN_COMBAT_IDLE_TIMEOUT_SECONDS}s 无日志输出）"
+                    )
+                    break
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as e:
+            logger.opt(exception=True).warning(f"执行层执行异常: {e}")
+            result["success"] = False
+            failure_reason = f"执行层执行异常: {e}"
+        finally:
+            if getattr(self, "_flow_v2", False):
+                # 先同步保存、再 await 清理：总时限可能在 monitor.stop/截图/
+                # kill_managed_process 的任一等待点击中，已捕获日志不能因此丢失。
+                with suppress(Exception):
+                    self._snapshot_v2_execution_report(exec_log)
+            await monitor.stop()
+            if (
+                not result["success"]
+                and self._error_screenshot_count() == screenshots_before
+            ):
+                # 超时、提前退出、必填配置缺失等不一定伴随新的 [ERR] 行，
+                # 结束进程前补一张当前画面；本轮已有截图则不重复抓取。
+                await self._capture_error_screenshot(f"执行层失败：{failure_reason}")
+            # 实际运行过的执行层若失败、部分失败或需关注，必须在首次停进程前
+            # 绑定本轮 exec_log 请求回放；不能等账号收尾时借用上一流程的日志。
+            execution_abnormal = not result["success"] or bool(
+                step_failed or partial_failed
+            )
+            if not execution_abnormal:
+                try:
+                    if getattr(self, "_flow_v2", False):
+                        replay_steps = self._snapshot_v2_execution_report(exec_log)
+                    else:
+                        replay_steps = (
+                            parse_execution_layer_report("".join(exec_log.content))
+                            or []
+                        )
+                    execution_abnormal = any(
+                        not step.get("ok", True)
+                        or bool(str(step.get("warning_text") or "").strip())
+                        for step in replay_steps
+                    )
+                except Exception as exc:  # noqa: BLE001 - 预判失败不能阻断停机
+                    logger.warning(f"执行层失败回放预判异常: {exc}")
+            try:
+                async with self._replay_before_stop(
+                    source=exec_log,
+                    abnormal=not cancelled and execution_abnormal,
+                ):
+                    self._exec_stop_confirmed = bool(await self.kill_managed_process())
+            finally:
+                if getattr(self._replay, "active_source", None) is exec_log:
+                    self._replay.active_source = None
+            if getattr(self, "_flow_v2", False):
+                with suppress(Exception):
+                    self._snapshot_v2_execution_report(exec_log)
+            # 「段」组文件由 _restore_one_dragon_config 统一删除（含异常路径）
+
+        # 累计成功领奖：日志已在 monitor.stop() 前捕获完毕，这里按步骤 uid 还原次数并落库。
+        # 放在失败/部分失败路径之前：本次已经领到的奖励是真实消耗，失败也要累计。
+        with suppress(Exception):
+            await self._record_boss_claims("".join(exec_log.content))
+
+        if missing_config:
+            # 具体到「哪一项缺什么」，避免只留一句笼统的「执行层失败」
+            reason = "；".join(missing_config)
+            failure_reason = f"执行层有任务未执行（配置缺失）: {reason}"
+            await self._push_dispatch_log(f"执行层有任务未执行：{reason}")
+            logger.warning(
+                f"账号 {self.cur_user_item.name} 执行层有任务未执行（配置缺失）: {reason}"
+            )
+
+        # 自定义项（配置组 / 脚本 / 路径 / 录制）不走 main.js，BGI 也不会因为其中某个项目
+        # 失败而判本次执行层失败（配置组照样走到「执行结束」），所以只能按 BGI 项目行自己补计；
+        # 否则这类失败会静默消失（2026-09-19 实机：自定义项失败仍报「成功」）。
+        stored_report = getattr(self, "_last_execution_report", None) or {}
+        if stored_report.get("log") is exec_log:
+            exec_steps = list(stored_report.get("steps") or [])
+        else:
+            exec_steps = parse_execution_layer_report("".join(exec_log.content)) or []
+        custom_failed_names = [
+            step["task"]
+            for step in exec_steps
+            if step.get("bgi_project") and not step["ok"]
+        ]
+        custom_failed = len(custom_failed_names)
+        # JS 收尾不覆盖 BGI 明确报出的任务失败；同一步只计一次，自定义项另行累加。
+        parsed_failed = sum(
+            not step["ok"] for step in exec_steps if not step.get("bgi_project")
+        )
+        failed_steps = max(partial_failed, step_failed, parsed_failed) + custom_failed
+        failed_names = "、".join(step["task"] for step in exec_steps if not step["ok"])
+        failure_detail = f"：{failed_names}" if failed_names else ""
+        if custom_failed:
+            logger.warning(
+                f"账号 {self.cur_user_item.name} 执行层有 {custom_failed} 个自定义项失败："
+                f"{'、'.join(custom_failed_names)}"
+                f"（配置组/脚本/路径/录制，已跳过并继续后续项目）"
+            )
+
+        # 收尾状态：成功必须用 "Success!"（final_task 的成功轮筛选与 on_crash 的
+        # 「非 Success! 即弹运行异常通知」都依赖这个契约串）
+        await exec_log.set_state(
+            status="Success!"
+            if result["success"]
+            else f"{failure_reason}{failure_detail}"
+        )
+        # 执行层整体失败后仍可能继续原生一条龙，已失败的步骤也必须进入最终汇总。
+        self.partial_failed_steps = (
+            getattr(self, "partial_failed_steps", 0) + failed_steps
+        )
+        if result["success"] and failed_steps:
+            # 有步骤失败并已跳过：按 2026-09-09 决策不判负（不重试、计入成功），但状态不能再
+            # 报「成功」——否则出现「任务没跑完却显示成功」（2026-09-15 实机：地脉花未打）。
+            await exec_log.set_state(
+                status=f"部分失败：{failed_steps} 个步骤未完成（已跳过继续）"
+            )
+
+        if result["success"]:
+            if failed_steps:
+                logger.warning(
+                    f"账号 {self.cur_user_item.name} 执行层完成，"
+                    f"但 {failed_steps} 个步骤失败{failure_detail}（已跳过并继续后续步骤）"
+                )
+                await self._push_dispatch_log(
+                    f"执行层完成，{failed_steps} 个步骤失败已跳过{failure_detail}"
+                    f"（结果记为部分失败）"
+                )
+            else:
+                await self._push_dispatch_log("执行层完成")
+        else:
+            await self._push_dispatch_log(f"执行层失败{failure_detail}")
+        return result["success"]
+
+    def _account_switch_method(self) -> str:
+        """读取托管级账号切换方式；缺失或非法值回落类默认 MAS。
+
+        存量脚本（5.5.0 升级、配置无该键）由 ``BetterGIFarmingConfig.load`` 迁移固化
+        BGI，正常路径不会缺失；此兜底仅覆盖未走迁移的边缘场景。
+        """
+        method = str(self.script_config.run.account_switch_method or "MAS")
+        return method if method in {"BGI", "MAS"} else "MAS"
+
+    async def _switch_account(self) -> bool:
+        """单独执行一次切号，返回是否切换成功。
+
+        按托管级 ``Run.account_switch_method`` 分流（新建托管默认 MAS、存量脚本
+        由配置迁移固化 BGI，取值口径见 ``BetterGIFarmingConfig.Run_AccountSwitchMethod``
+        注释）：
+
+        - ``MAS``：MAS 托管游戏启动后，由 MAS 前台 OCR 直接操控游戏切号
+          （官服按手机号/邮箱掩码或账密，B服按B站用户名，见
+          ``_switch_account_mas``）；
+        - ``BGI``：走 BetterGI「切换账号多模式」脚本（--startGroups）。
+
+        未配置账号时仅启动已绑定的客户端；失败/超时返回 False，
+        由调用方决定是否继续执行一条龙。
+        """
+        # 账号级游戏客户端路径（临时覆盖）：不写 BetterGI 全局配置——installPath
+        # 是全局单值，写入会污染其他「跟随全局」的账号（2026-09-23 实机）。
+        # 生效方式：MAS 方式自行按账号路径拉起游戏；BGI 脚本方式由 MAS 预拉起
+        # 后 BGI attach 运行中的客户端。
+        user_game_path = str(client_executable_path(self.cur_user_config) or "").strip()
+
+        account = str(self.cur_user_config.info.id or "").strip()
+        method = self._account_switch_method()
+        if not account:
+            return not user_game_path or await self._start_account_game(user_game_path)
+        if method == "MAS":
+            if not await self._start_account_game(user_game_path):
+                return False
+            return await self._switch_account_mas(account)
+
+        resource = str(self.cur_user_config.switch.resource or "官服").strip()
+        uid = str(self.cur_user_config.switch.uid or "").strip()
+        password = str(self.cur_user_config.info.password or "")
+
+        # 切换模式不再单独配置，按密码是否填写推断：
+        # 填密码 → 「账号+密码+OCR」，未填 → 「下拉列表」。
+        # B服 无下拉/OCR 方式，由 resolve_switch_settings 强制走「B服切换另一个账号匹配+键鼠」。
+        mode = "账号+密码+OCR" if password else "下拉列表"
+        global_account, servers, mode = account_switch.resolve_switch_settings(
+            resource, mode
+        )
+
+        # 1. 订阅脚本仓库（BetterGI 自行拉取/更新切换账号脚本）+ 生成配置组
+        #    首次使用/误删导致脚本本地缺失时，临时开启「运行前同步更新」，
+        #    让 BGI 在跑切号组前先把脚本同步拉下，避免「第一次启动切号必失败」。
+        script_missing = not account_switch.switch_script_dir(
+            self.script_root_path
+        ).is_dir()
+        script_present = account_switch.ensure_switch_subscription(
+            self.script_root_path, sync_update=script_missing
+        )
+        try:
+            account_switch.write_switch_group(
+                self.script_root_path,
+                account,
+                password,
+                mode,
+                global_account,
+                servers,
+                uid,
+            )
+            return await self._run_switch_group(script_present, user_game_path)
+        finally:
+            account_switch.scrub_switch_group(self.script_root_path)
+
+    async def _run_switch_group(
+        self, script_present: bool, user_game_path: str
+    ) -> bool:
+        """在临时凭据有效期间准备并执行 BGI 切号组。"""
+        await self._push_dispatch_log(
+            f"开始切换账号: --startGroups {account_switch.GROUP_NAME}"
+        )
+        logger.info(
+            f"账号 {self.cur_user_item.name} 启动 BetterGI 切换账号: "
+            f"{self.script_exe_path} --startGroups {account_switch.GROUP_NAME}"
+        )
+
+        # 2. 杀旧进程，保证单实例下 --startGroups 由新进程执行；杀不掉必须中止（同执行层）
+        if not await self.kill_managed_process():
+            logger.error(
+                f"账号 {self.cur_user_item.name} 切换账号未启动：{_BGI_UNKILLABLE_HINT}"
+            )
+            await self._push_dispatch_log(f"切换账号未启动：{_BGI_UNKILLABLE_HINT}")
+            return False
+
+        # 3. 脚本缺失（用户误删/初次使用）：首轮只保证订阅就绪，交给 BGI 启动后的后台
+        # 自动更新补位；仅当上一轮 BGI 运行结束后脚本仍缺失，才清理本地仓库强制重建。
+        # 必须放在杀进程之后，避免删掉仍被上一轮 BGI 使用或正在克隆中的仓库。
+        if script_present:
+            logger.info("切换账号脚本已存在于本地，BGI 启动时检查仓库更新")
+            await self._push_dispatch_log("切换账号脚本已就绪，随 BGI 启动检查仓库更新")
+        elif account_switch.rebuild_script_repo_if_checkout_failed(
+            self.script_root_path, self.script_info.script_id
+        ):
+            await self._push_dispatch_log(
+                "切换账号脚本上一轮仍未检出，已清理本地脚本仓库，由 BGI 启动时完整重建"
+                "（若网络较慢请耐心等待）"
+            )
+        else:
+            await self._push_dispatch_log(
+                "切换账号脚本缺失，已重新订阅，等待 BGI 启动后自动下载；"
+                "本轮若因此失败，下次运行会强制重建脚本仓库"
+            )
+
+        # 4. 账号级游戏客户端路径（临时覆盖）：MAS 先按生效路径拉起该账号的
+        # 客户端，BGI 启动后 attach 运行中的游戏——不写 BGI 全局配置
+        # （installPath 是全局单值，写入会污染其他跟随全局的用户）
+        if user_game_path and not await self._start_account_game(user_game_path):
+            return False
+
+        switch_success = asyncio.Event()
+        switch_result = {"success": False, "started": False}
+        # 已转述过到调度台的仓库进展（每个文案只推一次，避免刷屏）
+        repo_progress_reported: set[str] = set()
+
+        # 单组 --startGroups 的成功/失败判定取自 BetterGI 配置组日志：
+        #   成功: 配置组 "MAS切换账号" 执行结束
+        #   失败: 执行配置组任务时失败 / 任务启动失败 / [FTL]
+        switch_group_done = f'配置组 "{account_switch.GROUP_NAME}" 执行结束'
+        # 配置组内部仍由多个任务项组成，单个项 [ERR]/任务执行异常 是 TaskRunner 捕获后可恢复的
+        # 「任务级」异常，BGI 跳过该项继续跑、配置组仍能到达"执行结束"。与一条龙 check_log 一致，
+        # 不把 [ERR] 当 fatal，避免 BGI 本可续跑时被强杀。仅保留真正致命的标记。
+        switch_group_fail = (
+            "执行配置组任务时失败",
+            "任务启动失败",
+            "[FTL]",
+        )
+
+        async def on_switch_log(log_content: list[str], latest_time: datetime) -> None:
+            log = "".join(log_content)
+
+            # 转述 BGI 脚本仓库的下载/更新进展，避免下载阶段长时间无动静被误认为卡死
+            if prog := _latest_repo_progress(log):
+                if prog not in repo_progress_reported:
+                    repo_progress_reported.add(prog)
+                    await self._push_dispatch_log(prog)
+            if _is_switch_script_updated(log):
+                if "切换脚本已检出" not in repo_progress_reported:
+                    repo_progress_reported.add("切换脚本已检出")
+                    await self._push_dispatch_log(
+                        "切号脚本已从仓库检出: SwitchAccountMultipleMode"
+                    )
+
+            if switch_group_done in log:
+                switch_result["success"] = True
+                switch_success.set()
+            elif any(n in log for n in switch_group_fail):
+                switch_result["success"] = False
+                switch_success.set()
+            elif switch_result["started"] and not await self._bgi_alive():
+                # 进程已启动（search_process 确认过）后又在任务完成前退出
+                switch_success.set()
+
+        switch_monitor = LogMonitor(
+            self.log_time_range, self.log_time_format, on_switch_log
+        )
+
+        try:
+            await self.bettergi_process_manager.open_process(
+                self.script_exe_path,
+                "--startGroups",
+                account_switch.GROUP_NAME,
+                target_process=self.script_target_process_info,
+                elevated=self._launch_elevated(),
+            )
+            # open_process 内部 search_process 已确认目标进程存在，之后退出才算失败
+            switch_result["started"] = True
+            await asyncio.sleep(1)
+            # 传可调用对象：跨零点时自动切换到当日新日志，避免误判超时
+            await switch_monitor.start_monitor_file(
+                self._resolve_log_file_path, datetime.now()
+            )
+
+            try:
+                await asyncio.wait_for(
+                    switch_success.wait(), timeout=_BGI_SWITCH_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                switch_result["success"] = False
+                logger.warning(f"账号 {self.cur_user_item.name} 切换账号超时")
+        except Exception as e:
+            logger.opt(exception=True).warning(f"切换账号执行异常: {e}")
+            switch_result["success"] = False
+        finally:
+            await switch_monitor.stop()
+            await self.kill_managed_process()
+            # BGI 确实启动并退出过：记录脚本是否已检出，仍缺失则留下标记供下一轮
+            # 强制重建仓库；BGI 根本没起来时不记录，避免因启动失败误删用户仓库
+            if switch_result["started"]:
+                with suppress(Exception):
+                    account_switch.record_switch_checkout_result(
+                        self.script_root_path, self.script_info.script_id
+                    )
+
+        if switch_result["success"]:
+            await self._push_dispatch_log("切换账号完成")
+            logger.success(f"账号 {self.cur_user_item.name} 切换账号完成")
+        else:
+            await self._push_dispatch_log("切换账号失败或超时，已中止任务")
+            logger.warning(
+                f"账号 {self.cur_user_item.name} 切换账号失败或超时，已中止任务"
+            )
+        return switch_result["success"]
+
+    async def _start_account_game(self, user_game_path: str) -> bool:
+        try:
+            await self._ensure_user_game_running(user_game_path)
+        except Exception as error:
+            logger.opt(exception=True).warning(
+                f"账号 {self.cur_user_item.name} 游戏启动失败: {error}"
+            )
+            await self._push_dispatch_log(f"游戏启动失败: {error}")
+            return False
+        return True
+
+    async def _switch_account_mas(self, account: str) -> bool:
+        """MAS 侧强制切换账号（官服/B服）：托管启动游戏 + 前台 OCR 操控登录界面。
+
+        官服：有密码走「登录其他账号 + 剪贴板输入账密」，无密码走下拉列表按
+        掩码选号；B服：按B站用户名在登录记录面板选号（暂不支持账密登录）。
+        成功后游戏保持运行，与 BGI 脚本路径的收尾一致，由随后的一条龙接管。
+        失败返回 False，由调用方中止任务。
+        """
+        password = str(self.cur_user_config.info.password or "")
+        resource = str(self.cur_user_config.switch.resource or "官服").strip()
+
+        await self._push_dispatch_log("正在由 MAS 前台切换账号...")
+        # 切号在后台线程内同步执行，on_log 契约是同步回调；_push_dispatch_log 是
+        # async 方法，须经 run_coroutine_threadsafe 调度回事件循环（对齐 OK-WW/OK-NTE）
+        switch_loop = asyncio.get_running_loop()
+
+        def _push_switch_log(line: str) -> None:
+            asyncio.run_coroutine_threadsafe(self._push_dispatch_log(line), switch_loop)
+
+        try:
+            success = await account_switch_native.async_switch_account(
+                account, password, resource=resource, on_log=_push_switch_log
+            )
+        except Exception as e:
+            success = False
+            await self._push_dispatch_log(f"MAS 账号切换失败: {e}")
+            logger.opt(exception=True).warning(
+                f"账号 {self.cur_user_item.name} MAS 账号切换失败: {e}"
+            )
+        if success:
+            await self._push_dispatch_log("MAS 账号切换完成")
+            logger.success(f"账号 {self.cur_user_item.name} MAS 账号切换完成")
+        else:
+            await self._push_dispatch_log("MAS 账号切换失败，已中止任务")
+            logger.warning(
+                f"账号 {self.cur_user_item.name} MAS 账号切换失败，已中止任务"
+            )
+        return success
+
+    async def _ensure_user_game_running(self, user_game_path: str = "") -> Path:
+        """确保该账号的游戏客户端在运行（账号级路径临时生效，不写 BGI 配置）。
+
+        生效路径 = 账号级 ``Switch.game_path``（优先）或 BGI 全局配置。已运行的
+        本地客户端与生效路径一致时跳过启动；不一致时（CloseOnFinish 关闭时的
+        上一账号残留 / BGI 全局被外部改动）终止残留后拉起正确客户端——切号与
+        一条龙必须跑在该账号服务器对应的客户端上。
+
+        Returns:
+            Path: 生效的游戏主程序路径。
+
+        Raises:
+            RuntimeError: 路径未配置/不存在。
+        """
+        game_exe = game_info.resolve_game_exe(self.script_root_path, user_game_path)
+        running = await asyncio.to_thread(
+            game_info.find_running_game_exe, _BGI_LOCAL_GAME_PROCESS_NAMES
+        )
+        if running is not None:
+            if game_info.same_path(running, game_exe):
+                logger.info(
+                    f"检测到原神已在运行且与该账号客户端一致，跳过启动: {running}"
+                )
+                await self._push_dispatch_log("检测到原神已在运行，跳过游戏启动")
+                return game_exe
+            await self._push_dispatch_log(
+                f"检测到运行中的客户端 ({running}) 与该账号的游戏客户端不一致，正在关闭..."
+            )
+            await self._kill_game_processes(_BGI_LOCAL_GAME_PROCESS_NAMES)
+        await self._push_dispatch_log(f"正在由 MAS 启动原神: {game_exe.name}")
+        # 持有为实例属性：局部 ProcessManager 出栈后 asyncio 子进程 transport
+        # 被 GC 会产生 unclosed 告警噪音；保留句柄不影响 CloseOnFinish 收尾语义
+        self.switch_game_manager = ClientProcess(device=self.device)
+        # breakaway=True：游戏不该随后端退出（Runtime 用 KILL_ON_JOB_CLOSE 的
+        # Job 监督后端，子进程默认留在 Job 里被连带回收；对齐模拟器/游戏客户端
+        # 直拉调用点的既有惯例，见 windows/process.py 顶部契约说明）
+        point(self, "start_game")
+        await self.switch_game_manager.open_process(
+            game_exe, breakaway=True, owned=False
+        )
+        await self._push_dispatch_log("原神已拉起，等待窗口就绪...")
+        return game_exe
+
+    def is_log_stalled(
+        self, latest_time: datetime, minutes: int, key: str = "default"
+    ) -> bool:
+        """同一阶段的日志时间戳持续不变达到阈值时结束本轮。"""
+        now = time.monotonic()
+        previous, since = self._log_progress.get(key, (None, now))
+        if previous != latest_time:
+            since = now
+        self._log_progress[key] = (latest_time, since)
+        return now - since > minutes * 60
+
+    async def check_log(self, log_content: list[str], latest_time: datetime) -> None:
+        """按内置日志判定结果，未见成功日志便退出则视为异常。"""
+        log = "".join(log_content)
+        seen = getattr(self, "_native_error_capture_seen", 0)
+        if len(log_content) < seen:
+            seen = 0
+        new_lines = log_content[seen:] if len(log_content) > seen else []
+        self._native_error_capture_seen = len(log_content)
+        # 原生一条龙与执行层同口径：新增的错误信号到达时立即抓屏，不等收尾解析。
+        captured = await self._capture_error_signals(new_lines)
+        await self.cur_user_log.set_state(content=log_content)
+        await self.script_info.set_log(log)
+
+        log_status = "BetterGI 正常运行中"
+        user_item_status: str | None = None
+
+        # 进副本后打不了 / 游戏被留在副本里的提示：BGI 两种情况都照打「任务结束」继续后面的
+        # 任务（不判负），但要给一次可操作的原因；分步表与「部分失败」由 final_task 收尾处理
+        for hint in (_combat_script_miss_hint(log), _back_to_main_failed_hint(log)):
+            if hint and hint not in self._bgi_hints_pushed:
+                self._bgi_hints_pushed.add(hint)
+                logger.warning(f"账号 {self.cur_user_item.name} {hint}")
+                await self._push_dispatch_log(f"BetterGI 运行提示：{hint}")
+
+        # 切队配置错误（战斗队伍名在游戏内置找不到）优先于笼统的 [ERR] 判定，
+        # 并给一次指明队伍名的明确报错
+        if party_err := _party_config_error(log):
+            # 队伍名命中「队伍配置」表时额外标注来源：场景选队是运行时随机抽取的，
+            # 不指明来源账号很难定位到底是哪一行配置引起的
+            from_teams = any(t["name"] == party_err for t in self.one_dragon_teams)
+            source = "「队伍配置」表" if from_teams else "「战斗队伍」配置"
+            log_status = (
+                f"切队失败/配置错误: 战斗队伍「{party_err}」在游戏内队伍列表中未找到"
+                f"（来源：{source}）"
+            )
+            user_item_status = "异常"
+            if not self._party_err_pushed:
+                self._party_err_pushed = True
+                await self._push_dispatch_log(
+                    f"BetterGI 运行异常：战斗队伍「{party_err}」在游戏内未找到，"
+                    f"请核对 MAS 里该账号的{source}"
+                )
+        else:
+            for needle, msg in _BGI_BUILTIN_FATAL:
+                if needle in log:
+                    log_status = msg
+                    user_item_status = "异常"
+                    break
+            # 仅在未命中进程级致命日志时判定成功/提前退出/卡死/超时（for…else）
+            else:
+                if _one_dragon_sequence_done(log):
+                    log_status = "Success!"
+                    user_item_status = "完成"
+                elif not await self._bgi_alive():
+                    # 按进程名判定：BGI 自提权重启会换 PID，跟踪 PID 失效 ≠ 任务已死
+                    log_status = "BetterGI 在完成任务前退出"
+                    user_item_status = "异常"
+                elif "[ERR]" in log and self.is_log_stalled(
+                    latest_time, minutes=_BGI_ERR_STALL_MINUTES, key="err"
+                ):
+                    # [ERR] 后长时间无任何新日志行：BGI 既没走完收尾、也没继续推进也没退出，
+                    # 判定卡死提前失败（不等 RunTimeLimit）。仍在新行推进则不触发。
+                    log_status = (
+                        f"BetterGI 出现 [ERR] 后 {_BGI_ERR_STALL_MINUTES} "
+                        "分钟无进展（疑似卡死）"
+                    )
+                    user_item_status = "异常"
+                elif self.is_log_stalled(
+                    latest_time, minutes=self.script_config.run.run_time_limit
+                ):
+                    log_status = "BetterGI 运行超时"
+                    user_item_status = "异常"
+
+        if user_item_status == "异常" and not captured:
+            # 提前退出、卡死、超时、切队配置错误等未必伴随新的 ERR 行，仍留当前画面。
+            await self._capture_error_screenshot(f"运行异常：{log_status}")
+        await self.cur_user_log.set_state(status=log_status)
+        if user_item_status is not None:
+            await self.cur_user_item.set_state(status=user_item_status)
+
+        logger.debug(f"BetterGI 日志分析结果: {self.cur_user_log.status}")
+        if self.cur_user_log.status != "BetterGI 正常运行中":
+            logger.info(f"BetterGI 任务结果: {self.cur_user_log.status}, 日志锁已释放")
+            self.wait_event.set()
+
+    async def finish(self):
+        if not self._ready:
+            return
+        try:
+            await self.finish_account()
+        finally:
+            await self.run_user_scripts_after()
+
+    def _v1_abnormal_steps_preview(self) -> bool:
+        """旧版在收尾解析步骤前，先判断成功轮里是否已有失败或需关注的步骤。
+
+        ``_replay_before_stop`` 必须在结束 BetterGI 进程之前发起回放；而旧版
+        的步骤异常要到 ``finish_account`` 后半段解析日志后才计数。这里只做与后续
+        同一口径的只读预判（失败与 ``warning_text`` 都算异常），不提前改写正式
+        计数或历史。
+        """
+
+        try:
+            task_names = self._native_one_dragon_task_names()
+            runs = [item for _, item in self.cur_user_item.iter_history_logs()]
+
+            def abnormal(steps: list[dict] | None) -> bool:
+                return any(
+                    not step.get("ok", True)
+                    or bool(str(step.get("warning_text") or "").strip())
+                    for step in steps or ()
+                )
+
+            # 执行层相：与收尾 __phase_steps 一致，单批取成功轮，多批合并全部批次。
+            exec_runs = [
+                item for item in runs if getattr(item, "phase", "") == "执行层"
+            ]
+            if len(exec_runs) <= 1:
+                exec_steps: list[dict] | None = None
+                for item in reversed(exec_runs):
+                    parsed = parse_execution_layer_report(
+                        "".join(getattr(item, "content", []) or [])
+                    )
+                    if getattr(item, "status", "") == "Success!":
+                        exec_steps = parsed
+                        break
+                    if parsed and exec_steps is None:
+                        exec_steps = parsed
+            else:
+                exec_steps = []
+                for item in exec_runs:
+                    exec_steps.extend(
+                        parse_execution_layer_report(
+                            "".join(getattr(item, "content", []) or [])
+                        )
+                        or []
+                    )
+            if abnormal(exec_steps):
+                return True
+
+            # 原生相：取最后一个成功轮；成功轮无步骤也不沿用旧失败轮。
+            for item in reversed(runs):
+                if getattr(item, "phase", "") != "一条龙":
+                    continue
+                if getattr(item, "status", "") != "Success!":
+                    continue
+                content = "".join(getattr(item, "content", []) or [])
+                steps = _merge_one_dragon_reports(
+                    parse_one_dragon_report(content, task_names),
+                    parse_execution_layer_report(content),
+                )
+                return abnormal(steps)
+        except Exception as error:  # noqa: BLE001 - 预判失败不能让正常收尾中断
+            logger.debug(f"失败回放预判旧版步骤异常: {type(error).__name__}")
+        return False
+
+    def _replay_should_capture(
+        self, *, final: bool = True, abnormal: bool | None = None
+    ) -> bool:
+        """本次账号运行是否值得保存失败回放（含部分失败与需关注异常）。"""
+
+        if (
+            not final
+            or not self._replay.started
+            or self.cancelled
+            or not self.script_config.run.failure_replay_enabled
+        ):
+            return False
+        if abnormal is not None:
+            return bool(abnormal)
+        if not self.run_complete:
+            return True
+        # BGI 常把单个任务失败吞掉后继续收尾并打印 Success!；插件已按步骤/
+        # 流程判成“部分失败”或带“需关注”警告，通知也会这么展示，回放必须与
+        # 这一结论一致（不能只看 run_complete）。
+        if str(getattr(self, "execution_failure_summary", "") or "").strip():
+            return True
+        if int(getattr(self, "partial_failed_steps", 0) or 0) > 0:
+            return True
+        if int(getattr(self, "warning_steps", 0) or 0) > 0:
+            return True
+        report = getattr(self, "_v2_run_report", None)
+        if isinstance(report, dict) and int(report.get("warnings_count") or 0) > 0:
+            return True
+        if not getattr(self, "_flow_v2", False):
+            return self._v1_abnormal_steps_preview()
+        return False
+
+    def _replay_before_stop(
+        self,
+        *,
+        source: LogRecord | None,
+        final: bool = True,
+        abnormal: bool | None = None,
+    ):
+        return self._replay.before_stop(
+            failed=self._replay_should_capture(final=final, abnormal=abnormal),
+            source=source,
+        )
+
+    async def finish_account(self):
+        collector = getattr(self, "_error_screenshots", None)
+        if (
+            collector is not None
+            and collector.enabled
+            and not self._error_screenshot_count()
+            and not getattr(self, "run_complete", False)
+            and not getattr(self, "cancelled", False)
+        ):
+            # 兜底：内部异常/总时限等可能没有经过日志错误行，趁窗口还在补一张。
+            status = getattr(getattr(self, "cur_user_log", None), "status", "")
+            await self._capture_error_screenshot(
+                f"运行未完成：{status or '未给出结果'}"
+            )
+
+        # 结束时先清理进程与监控
+        if self.log_monitor is not None:
+            with suppress(Exception):
+                await self.log_monitor.stop()
+        # 只有仍与实际运行过的 BGI 实例绑定的日志才是回放候选。日常正常结束后
+        # active_source 已清空；后续流程若在物化阶段失败、根本没启动 BGI，不能
+        # 回头把账号级失败挂到上一段成功的日志上。
+        replay_source = getattr(self._replay, "active_source", None)
+        try:
+            async with self._replay_before_stop(source=replay_source):
+                stop_confirmed = await self.kill_managed_process()
+        finally:
+            if (
+                replay_source is not None
+                and getattr(self._replay, "active_source", None) is replay_source
+            ):
+                self._replay.active_source = None
+        if getattr(self, "_flow_v2", False):
+            if stop_confirmed:
+                with suppress(Exception):
+                    pending_errors = await self._flush_v2_pending_receipts()
+                    if pending_errors:
+                        logger.warning(
+                            f"账号 {self.cur_user_item.name} 三流程回执仍未恢复: "
+                            f"{'；'.join(pending_errors)}"
+                        )
+            if getattr(self, "_v2_pending_receipts", None):
+                logger.warning(
+                    f"账号 {self.cur_user_item.name} BetterGI 退出未确认，"
+                    "暂不恢复三流程运行时回执"
+                )
+
+        # 关闭游戏可能撞上客户端自行退出；运行结果仍须保存。
+        try:
+            await self._close_game()
+        except Exception as error:
+            logger.opt(exception=True).warning(f"关闭游戏失败: {error}")
+
+        # 写入历史记录（对齐 General/SRC/MaaEnd/Okww 行为）
+        await self.run_user_scripts_after()
+
+        if getattr(self, "_flow_v2", False):
+            # v2 只投影运行期收口的证据；旧两相解析整段留给 v1，不在这里再跑一次。
+            await self._finish_account_v2()
+            return
+
+        # v2 的日常容器在运行结束已按回执清理，任务名必须在物化时捕获（用于分步报告
+        # 把「一条龙任务执行: X/N」还原成任务名，含两次合成树脂）。
+        native_task_names = (
+            list(getattr(self, "_v2_daily_task_names", []) or [])
+            if getattr(self, "_flow_v2", False)
+            else self._native_one_dragon_task_names()
+        )
+        history_records = []
+        for t, log_item in self.cur_user_item.iter_history_logs():
+            if log_item.status == "BetterGI 正常运行中" or (
+                self.cancelled
+                and log_item is self.cur_user_log
+                and log_item.status == "未开始监看日志"
+            ):
+                await log_item.set_state(status="任务被用户手动中止")
+
+            was_cancelled = (
+                self.cancelled
+                and log_item is self.cur_user_log
+                and log_item.status == "任务被用户手动中止"
+            )
+            if len(log_item.content) == 0:
+                await log_item.set_state(content=["未捕获到任何日志内容"])
+                if not was_cancelled:
+                    await log_item.set_state(status="未捕获到日志")
+
+            # 警告只影响展示文案，历史状态与重试选轮仍使用原始运行结果；
+            # 但已确认的失败步骤属于部分失败，历史按失败归档并承接失败回放。
+            history_status = log_item.status
+            failed = 0
+            warnings = 0
+            if log_item.status == "Success!":
+                content = "".join(log_item.content)
+                steps = _merge_one_dragon_reports(
+                    parse_one_dragon_report(content, native_task_names),
+                    parse_execution_layer_report(content),
+                )
+                failed = sum(not step["ok"] for step in steps or [])
+                warnings = sum(bool(step.get("warning_text")) for step in steps or [])
+                if failed or warnings:
+                    history_status = (
+                        f"流程完成（有警告：{failed} 个步骤失败，{warnings} 项需关注）"
+                    )
+
+            data = {}
+            if self.drop_statistics_enabled:
+                try:
+                    drops = parse_drop_lines(log_item.content)
+                    if drops:
+                        data["drop_statistics"] = {"kind": "counter", "value": drops}
+                except Exception as error:
+                    diagnostic = f"BetterGI 掉落统计解析失败：{error}"
+                    logger.opt(exception=True).warning(diagnostic)
+                    await log_item.append_content(f"\n{diagnostic}\n")
+            history_records.append(
+                HistoryWrite(
+                    time=t.astimezone(UTC4),
+                    username=self.cur_user_item.name,
+                    script_name=self.script_info.name,
+                    status=(
+                        "error"
+                        if failed or warnings
+                        else "success"
+                        if log_item.status == "Success!"
+                        else "cancelled"
+                        if was_cancelled
+                        else "error"
+                    ),
+                    message=history_status,
+                    logs="".join(log_item.content),
+                    data=data,
+                )
+            )
+            # 只把回放交给实际触发它的日志；后续流程成功、失败或取消都不改变归属。
+            if not was_cancelled:
+                self._replay.attach(log_item, history_records[-1])
+
+        # 一条龙分步执行报告：按执行顺序列出每步做了什么、成败与经过（供统计通知/邮件模板）。
+        # 一次任务最多两相（执行层 → 原生一条龙），两相**都要进表**：只取一相会让后跑的
+        # 日常相把战斗 4 项顶掉（2026-09-19 实机：通知只见「领取邮件/领取尘歌壶奖励/
+        # 领取每日奖励」，执行层的幽境危战/地脉花/首领讨伐/秘境全看不见）。
+        # 同一相的多轮日志只可能是重试，故每相只取一轮：成功轮优先，无成功轮时取最后一轮
+        # 能解析出步骤的（末轮可能在打出标记前就失败）。成功轮无步骤则不沿用旧轮。
+        runs = [item for _, item in self.cur_user_item.iter_history_logs()]
+
+        def _phase_steps(
+            parser: Callable[[str], list[dict] | None], *, phase: str
+        ) -> list[dict] | None:
+            """取成功轮的步骤（可为空），否则取最近一轮能解析出的步骤。"""
+            fallback: list[dict] | None = None
+            for item in reversed(runs):
+                if item.phase != phase:
+                    continue
+                steps = parser("".join(item.content))
+                if item.status == "Success!":
+                    # 成功轮没有可解析步骤时也不应沿用旧失败轮的结果。
+                    return steps
+                if not steps:
+                    continue
+                if fallback is None:
+                    fallback = steps
+            return fallback
+
+        # 注意：执行层以「部分失败」收尾的那些轮同样要取——单步失败被判负、状态不是
+        # Success!，只认成功轮会把它整相丢掉。
+        # 这一相不止 main.js 的战斗步：队列里的自定义项（配置组 / 脚本 / 路径 / 录制）由
+        # 同一次 --startGroups 直连 BGI 配置组执行，解析器按 BGI 项目行一并还原
+        # （2026-09-19 实机：只有自定义项的运行整块分步表缺失）。
+        def _native_steps(content: str) -> list[dict] | None:
+            # 原生一条龙也可穿插配置组。两类步骤取自同一轮，按原始日志位置合并，
+            # 避免拿原生配置组的结果顶掉前一相的执行层结果。
+            steps = _merge_one_dragon_reports(
+                parse_one_dragon_report(content, native_task_names),
+                parse_execution_layer_report(content),
+            )
+            if steps:
+                steps.sort(key=lambda step: step["log_line"])
+                for index, step in enumerate(steps, 1):
+                    step["index"] = index
+            return steps
+
+        # 混排队列会按作用域拆成多个执行层批次（各自一条日志记录）；同属执行层这一相，
+        # 按实际执行顺序合并全部批次，不能只取最后一批导致前面的自定义/内置步骤从分步表消失。
+        exec_runs = [item for item in runs if item.phase == "执行层"]
+        if len(exec_runs) <= 1:
+            exec_steps = _phase_steps(parse_execution_layer_report, phase="执行层")
+        else:
+            combined_exec: list[dict] = []
+            for item in exec_runs:
+                combined_exec.extend(
+                    parse_execution_layer_report("".join(item.content)) or []
+                )
+            exec_steps = combined_exec or None
+        native_steps = _phase_steps(_native_steps, phase="一条龙")
+        if getattr(self, "_flow_v2", False):
+            # v2 实际顺序：日常（原生容器 + 内嵌 MAS 体力组）→ 自由（执行层自定义段）。
+            one_dragon_report = _merge_one_dragon_reports(native_steps, exec_steps)
+        else:
+            one_dragon_report = _merge_one_dragon_reports(exec_steps, native_steps)
+        # ── 大地图路线归类与专用播报 ──
+        # 路线专区按“尝试”统计本次账号全部轮次；通用分步表仍只取选定的一轮。
+        # 无论用户选择哪个播报模式，路线失败仍通过最终分步表的 ok/warning 参与整体状态。
+        self.route_report_lines = []
+        route_attempts: list[dict[str, Any]] = []
+        try:
+            route_attempts = self._collect_route_attempts(runs)
+        except Exception as error:
+            logger.opt(exception=True).warning(
+                f"路线材料归类失败，按未分类处理: {error}"
+            )
+        route_mode = str(getattr(self, "route_report_mode", DEFAULT_ROUTE_REPORT_MODE))
+        display_steps, _ = select_route_reporting(one_dragon_report, route_mode)
+        self.route_report_lines = route_report_lines(route_attempts, route_mode)
+        self.warning_steps = sum(
+            bool(step.get("warning_text")) for step in one_dragon_report or []
+        )
+        # 原生一条龙的任务级异常（匹配不到自动战斗脚本、切队回不到主界面…）会让该任务被跳过，
+        # BGI 却照打「任务结束」并继续后面的任务，只看「一条龙和配置组任务结束」会整条判成功
+        # （2026-09-19 实机：秘境一仗没打、领奖也没领，通知却是「成功」）。分步表里判失败的步
+        # 计入「部分失败」——与执行层同口径：照常计次，但状态与通知必须反映未完成。
+        native_failed = sum(1 for s in native_steps or [] if not s["ok"])
+        if native_failed:
+            self.partial_failed_steps += native_failed
+            logger.warning(
+                f"账号 {self.cur_user_item.name} 一条龙有 {native_failed} 个任务未干成"
+                f"（已跳过并继续后续任务）"
+            )
+        if one_dragon_report:
+            # 必须留痕：分步表少了一相时，先看这行就知道是「那相没跑/没解析出步骤」还是「拼接漏了」
+            logger.info(
+                f"账号 {self.cur_user_item.name} 分步表：执行层 {len(exec_steps or [])} 步 + "
+                f"一条龙 {len(native_steps or [])} 步 = {len(one_dragon_report)} 行"
+            )
+
+        # ── 节点详情注入（推送报告用）──
+        # 分步表即节点：日志已由 LogMonitor 按相/按轮捕获进 log_record，这里只把
+        # 合并分步表在专项内转换并交付，manager.final_task 选择条目并调用公共报告排版。
+        # 开关关闭时不注入，push_log 保持为空；on_crash 后 final_task
+        # 仍会执行，崩溃前能解析出的步骤同样进报告。
+        if self.push_log_mode != "关闭" and display_steps:
+            await self._append_step_details(display_steps)
+
+        # 掉落统计：解析各轮日志里的「本轮奖励识别结果」（BGI 奖励识别打印的行），
+        # 按物品跨轮跨来源累加。与分步报告不同——掉落是逐轮产出，必须合并全部轮次，
+        # 因此不挑轮次；识别未开启或日志里没有该行时结果为空表，通知里整块省略。
+        aggregate = aggregate_data(
+            [
+                HistoryAggregationItem(time=record.time, data=record.data)
+                for record in history_records
+            ]
+        )
+        statistics = {key: value.value for key, value in aggregate.data.items()}
+        drop_statistics = statistics.get("drop_statistics", {})
+
+        await self._persist_user_run_result()
+        self._restore_one_dragon_config()
+
+        if history_records:
+            await save_history(history_records)
+
+        if history_records:
+            try:
+                statistics = {
+                    key: value.value
+                    for key, value in aggregate_data(
+                        [
+                            HistoryAggregationItem(time=record.time, data=record.data)
+                            for record in history_records
+                        ]
+                    ).data.items()
+                }
+                if display_steps:
+                    statistics["one_dragon_steps"] = display_steps
+                if self.route_report_lines:
+                    statistics["route_report_text"] = "\n".join(self.route_report_lines)
+                if drop_statistics:
+                    statistics["drop_statistics"] = drop_statistics
+                statistics["user_info"] = self.cur_user_item.name
+                statistics["warning_count"] = (
+                    self.partial_failed_steps
+                    + self.warning_steps
+                    + bool(self.execution_failure_summary)
+                )
+                start_time = getattr(self, "user_start_time", datetime.now())
+                statistics["start_time"] = start_time.strftime("%Y-%m-%d %H:%M:%S")
+                statistics["end_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                if not self.run_complete:
+                    user_result, success_symbol = self.cur_user_item.result, "X"
+                elif self.execution_failure_summary:
+                    user_result = f"一条龙日常完成；{self.execution_failure_summary}"
+                    success_symbol = "⚠"
+                elif statistics["warning_count"]:
+                    user_result = (
+                        f"代理流程完成（有警告：{self.partial_failed_steps} 个步骤失败，"
+                        f"{self.warning_steps} 项需关注）"
+                    )
+                    success_symbol = "⚠"
+                else:
+                    user_result, success_symbol = "代理任务全部完成", "√"
+                statistics["user_result"] = user_result
+                # 统计通知的字段清单：用于确认分步表/掉落表这类可选区块到底有没有下发
+                logger.info(
+                    f"账号 {self.cur_user_item.name} 统计通知字段: "
+                    f"{sorted(statistics.keys())}"
+                )
+                delivery = await Notify.push_statistics_report(
+                    payload=_format_bettergi.build_statistics_payload(
+                        title=f"{datetime.now().strftime('%m-%d')} |{success_symbol}|  {self.cur_user_item.name} 的 BetterGI 自动代理统计报告",
+                        message=statistics,
+                    ),
+                    user_config=self.cur_user_config,
+                    task_info=self.task_info,
+                    compact_summary=True,
+                )
+                if delivery.attempted == 0:
+                    logger.debug("BetterGI 账号统计没有可投递的目标")
+            except Exception as e:
+                # 失败不再静默：既记 ERROR 日志，也推到调度台实时日志，让用户能看到推送为何失败
+                await self._push_dispatch_log(f"推送账号统计通知失败: {e}")
+                logger.opt(exception=True).error(
+                    f"推送 BetterGI 账号统计通知时出现异常: {e}"
+                )
+
+    async def _finish_account_v2(self) -> None:
+        """v2 收尾：一次投影、兼容历史写入、同一报告驱动全部通知视图。"""
+
+        report = self._build_v2_run_report()
+        self.partial_failed_steps = int(report.get("failed_steps_count") or 0)
+        self.warning_steps = int(report.get("warning_steps_count") or 0)
+        all_steps = [
+            step
+            for flow in report.get("flows") or []
+            for attempt in flow.get("attempts") or []
+            for step in attempt.get("steps") or []
+        ]
+        route_attempts = [
+            route
+            for flow in report.get("flows") or []
+            for attempt in flow.get("attempts") or []
+            for route in attempt.get("routes") or []
+        ]
+        route_mode = str(getattr(self, "route_report_mode", DEFAULT_ROUTE_REPORT_MODE))
+        display_steps, _ = select_route_reporting(all_steps or None, route_mode)
+        self.route_report_lines = (
+            route_report_lines(route_attempts, route_mode, include_flow=True)
+            if route_attempts
+            else []
+        )
+        if all_steps:
+            logger.info(
+                f"账号 {self.cur_user_item.name} v2 报告："
+                f"{len(all_steps)} 步，{len(route_attempts)} 次路线尝试"
+            )
+        if self.push_log_mode != "关闭" and display_steps:
+            await self._append_step_details(display_steps)
+
+        # 把结构化事件按绑定的日志对象分回历史记录；旧 counter 总值仍按物品汇总。
+        attempt_by_log: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for flow in report.get("flows") or []:
+            evidence_list = (
+                getattr(self, "_v2_attempt_evidence", {}).get(flow["flow_id"]) or []
+            )
+            for attempt, evidence in zip(flow.get("attempts") or [], evidence_list):
+                log_obj = evidence.get("_log_obj")
+                if log_obj is not None:
+                    attempt_by_log[id(log_obj)] = (flow, attempt)
+
+        history_records = []
+        for t, log_item in self.cur_user_item.iter_history_logs():
+            if log_item.status == "BetterGI 正常运行中" or (
+                self.cancelled
+                and log_item is self.cur_user_log
+                and log_item.status == "未开始监看日志"
+            ):
+                await log_item.set_state(status="任务被用户手动中止")
+            was_cancelled = (
+                self.cancelled
+                and log_item is self.cur_user_log
+                and log_item.status == "任务被用户手动中止"
+            )
+            if len(log_item.content) == 0:
+                await log_item.set_state(content=["未捕获到任何日志内容"])
+                if not was_cancelled:
+                    await log_item.set_state(status="未捕获到日志")
+            matched = attempt_by_log.get(id(log_item))
+            flow_report, attempt = matched if matched is not None else (None, None)
+            history_status = log_item.status
+            if attempt is not None and log_item.status == "Success!":
+                failed = sum(1 for step in attempt["steps"] if not step.get("ok"))
+                warned = sum(1 for step in attempt["steps"] if step.get("warning_text"))
+                if failed or warned:
+                    history_status = (
+                        f"流程完成（有警告：{failed} 个步骤失败，{warned} 项需关注）"
+                    )
+            data: dict[str, Any] = {}
+            if self.drop_statistics_enabled and attempt is not None:
+                counts: dict[str, int] = {}
+                for event in attempt.get("drop_events") or []:
+                    for item in event.get("items") or []:
+                        name = str(item.get("name") or "")
+                        count = int(item.get("count") or 0)
+                        if name and count > 0:
+                            counts[name] = counts.get(name, 0) + count
+                if counts:
+                    data["drop_statistics"] = {"kind": "counter", "value": counts}
+            attempt_finished = bool(
+                matched is not None
+                and flow_report.get("status") in {"completed", "partial"}
+            )
+            attempt_failed = bool(
+                matched is not None
+                and (
+                    flow_report.get("status") in {"failed", "partial", "blocked"}
+                    or any(
+                        not step.get("ok", True)
+                        or bool(str(step.get("warning_text") or "").strip())
+                        for step in attempt.get("steps") or ()
+                    )
+                    or bool(flow_report.get("warnings"))
+                )
+            )
+            attempt_cancelled = bool(
+                matched is not None and flow_report.get("status") == "cancelled"
+            )
+            history_records.append(
+                HistoryWrite(
+                    time=t.astimezone(UTC4),
+                    username=self.cur_user_item.name,
+                    script_name=self.script_info.name,
+                    status=(
+                        "cancelled"
+                        if was_cancelled or attempt_cancelled
+                        else "error"
+                        if attempt_failed
+                        else "success"
+                        if log_item.status == "Success!" or attempt_finished
+                        else "error"
+                    ),
+                    message=history_status,
+                    logs="".join(log_item.content),
+                    data=data,
+                )
+            )
+            # 日常已触发并保存的回放不因后续自由流程异常或取消而改挂、丢失。
+            if not was_cancelled and not attempt_cancelled:
+                self._replay.attach(log_item, history_records[-1])
+        if history_records:
+            # 只挂在最后一条，避免把同一份账号快照重复存多份；累计仍由旧 counter 求和。
+            history_records[-1].data["bettergi_run_report_v1"] = (
+                HistorySnapshotStatistic(value=report_for_snapshot(report))
+            )
+
+        await self._persist_user_run_result()
+        self._restore_one_dragon_config()
+        if history_records:
+            await save_history(history_records)
+
+        if not history_records:
+            return
+        try:
+            statistics: dict[str, Any] = {}
+            if display_steps:
+                statistics["one_dragon_steps"] = display_steps
+            if self.route_report_lines:
+                statistics["route_report_text"] = "\n".join(self.route_report_lines)
+            drops = report.get("drop_summary") or {}
+            if drops.get("total"):
+                statistics["drop_statistics"] = drops["total"]
+            statistics["user_info"] = self.cur_user_item.name
+            statistics["warning_count"] = int(report.get("warnings_count") or 0)
+            start_time = getattr(self, "user_start_time", datetime.now())
+            statistics["start_time"] = start_time.strftime("%Y-%m-%d %H:%M:%S")
+            statistics["end_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            user_result, success_symbol, _ = render_account_result(report)
+            if (
+                not self.run_complete
+                and not report.get("terminal")
+                and report.get("status") != "cancelled"
+            ):
+                user_result, success_symbol = (
+                    getattr(self.cur_user_item, "result", "代理任务未完成"),
+                    "X",
+                )
+            statistics["user_result"] = user_result
+            statistics["run_report"] = report
+            logger.info(
+                f"账号 {self.cur_user_item.name} 统计通知字段: "
+                f"{sorted(statistics.keys())}"
+            )
+            delivery = await Notify.push_statistics_report(
+                payload=_format_bettergi.build_statistics_payload(
+                    title=(
+                        f"{datetime.now().strftime('%m-%d')} |{success_symbol}|  "
+                        f"{self.cur_user_item.name} 的 BetterGI 自动代理统计报告"
+                    ),
+                    message=statistics,
+                ),
+                user_config=self.cur_user_config,
+                task_info=self.task_info,
+                compact_summary=True,
+            )
+            if delivery.attempted == 0:
+                logger.debug("BetterGI 账号统计没有可投递的目标")
+        except Exception as error:
+            await self._push_dispatch_log(f"推送账号统计通知失败: {error}")
+            logger.opt(exception=True).error(
+                f"推送 BetterGI 账号统计通知时出现异常: {error}"
+            )
+
+    async def _persist_user_run_result(self) -> None:
+        if self.cur_user_config is None:
+            return
+
+        if self.run_complete:
+            if (
+                self.cur_user_config.data.proxy_times == 0
+                and self.cur_user_config.info.remained_day != -1
+            ):
+                self.cur_user_config.info.remained_day = (
+                    self.cur_user_config.info.remained_day - 1
+                )
+                await self.cur_user_config.commit()
+            self.cur_user_config.data.proxy_times = (
+                self.cur_user_config.data.proxy_times + 1
+            )
+            await self.cur_user_config.commit()
+            self.cur_user_config.data.last_proxy_status = (
+                "失败" if self.execution_failure_summary else "成功"
+            )
+            await self.cur_user_config.commit()
+            if self.execution_failure_summary:
+                await self.cur_user_item.set_state(status="部分失败")
+                logger.warning(f"一条龙日常已完成；{self.execution_failure_summary}")
+                return
+            # 与上游整体结果一致；分步问题不升级为整条失败，也不触发失败重试/推送。
+            await self.cur_user_item.set_state(
+                status="部分失败" if self.partial_failed_steps else "完成"
+            )
+            if self.partial_failed_steps or self.warning_steps:
+                logger.warning(
+                    f"账号 {self.cur_user_uid} 的 BetterGI 自动代理流程完成（有警告："
+                    f"{self.partial_failed_steps} 个步骤失败，{self.warning_steps} 项需关注）"
+                )
+            else:
+                logger.success(
+                    f"账号 {self.cur_user_uid} 的 BetterGI 自动代理任务已完成"
+                )
+        else:
+            self.cur_user_config.data.last_proxy_status = "失败"
+            await self.cur_user_config.commit()
+            if self.cur_user_item.status != "完成":
+                await self.cur_user_item.set_state(status="异常")
+
+    async def on_crash(self, e: Exception):
+        if not self._ready:
+            await super().on_crash(e)
+            return
+        await self.cur_user_item.set_state(status="异常")
+        if self.cur_user_log is not None:
+            await self.cur_user_log.set_state(status=f"BetterGI 运行异常: {e}")
+        logger.opt(exception=True).warning(f"BetterGI 自动代理任务出现异常: {e}")
+        if self.wait_event is not None:
+            self.wait_event.set()
+        with suppress(Exception):
+            await Publisher.send(
+                id=self.task_info.task_id,
+                type="task.notice",
+                data=WSTaskNoticeData(
+                    level="error",
+                    message=f"BetterGI 自动代理任务出现异常: {e}",
+                ),
+            )
+        await self._capture_error_screenshot(f"运行异常：{e}")
+        with suppress(Exception):
+            replay_source = getattr(self._replay, "active_source", None)
+            try:
+                async with self._replay_before_stop(source=replay_source):
+                    await self.kill_managed_process()
+            finally:
+                if (
+                    replay_source is not None
+                    and getattr(self._replay, "active_source", None) is replay_source
+                ):
+                    self._replay.active_source = None
+        with suppress(Exception):
+            await self._persist_user_run_result()
+
+        # 异常退出也要还原 BetterGI 现场（切号失败/中途崩溃不得污染原配置）
+        try:
+            self._restore_one_dragon_config()
+        except Exception as e:
+            logger.opt(exception=True).warning(
+                f"异常退出后恢复 BetterGI 一条龙配置失败: {e}"
+            )
+
+        # 推送通知（复用 Notify）
+        try:
+            if (
+                self.cur_user_log is not None
+                and self.cur_user_log.status
+                and self.cur_user_log.status != "Success!"
+            ):
+                await Notify.send_notice(
+                    LocalNotice(
+                        title="BetterGI 运行异常",
+                        message=f"账号 {self.cur_user_item.name}：{self.cur_user_log.status}",
+                        ticker="异常",
+                        duration_seconds=3,
+                    )
+                )
+        except Exception:
+            pass
+
+    async def _kill_game_processes(self, names: tuple[str, ...] | list[str]) -> None:
+        """按完整映像名（含 .exe）逐一强制结束游戏进程（含子进程），失败必须落日志。
+
+        游戏对 WM_CLOSE 无响应：taskkill 不带 /F 的「优雅关闭」会一直等待进程
+        退出直至 60s 超时抛异常，反而跳过后续的强制关闭（旧实现的游戏残留根因），
+        故这里直接 /F 结束。
+        """
+        if self.device is not None and self.device.control.config.info.type == "client":
+            await ClientProcess(device=self.device).kill()
+            return
+        for image in names:
+            try:
+                result = await kill_windows_process_tree_by_image(image)
+                if result.returncode != 0:
+                    reason = (result.stderr or result.stdout or "").strip()
+                    if "没有找到进程" in reason or "not found" in reason.lower():
+                        continue  # 该名称的客户端本就未运行，属正常
+                    logger.warning(f"关闭游戏进程 {image} 失败: {reason}")
+                    if "拒绝访问" in reason or "access" in reason.lower():
+                        await self._push_dispatch_log(
+                            "关闭游戏失败：游戏以管理员权限运行，MAS 无权结束。"
+                            "请以管理员身份运行 AUTO-MAS，或将游戏与 BetterGI 改为普通权限启动"
+                        )
+                    else:
+                        await self._push_dispatch_log(
+                            f"关闭游戏进程 {image} 失败: {reason}"
+                        )
+            except Exception as e:
+                logger.warning(f"关闭游戏进程 {image} 失败: {e}")
+
+    async def _close_game(self) -> None:
+        """任务结束后关闭原神游戏进程。
+
+        按进程名逐一强制结束，覆盖官服/B服/国际服/云原神等客户端。
+        taskkill 非零返回（拒绝访问/进程不存在）必须落日志，否则关闭失败
+        在收尾里完全无痕、无法排查。
+        """
+        if not self.script_config.game_options.close_on_finish:
+            return
+
+        await self._push_dispatch_log("任务结束，正在关闭游戏进程")
+        point(self, "stop_game")
+        await self._kill_game_processes(_BGI_GAME_PROCESS_NAMES)
+        await self._push_dispatch_log("游戏进程已关闭")
+
+    async def wait_game_exit_before_next_user(self) -> None:
+        """多账号切换：等上一账号的原神进程完全退出后再进下个账号。
+
+        调度器仅在上一账号已收尾、下一账号通过检查且将实际执行时调用。
+        关闭请求后进程仍可能短暂可见，须等其退出后再做下一账号的启动检测；
+        检查范围与收尾关闭的客户端一致，含云原神。不关游戏的配置不等待。
+        """
+        if not self.script_config.game_options.close_on_finish:
+            return
+        deadline = time.monotonic() + _GAME_EXIT_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            # 账号间等待可被取消；调度器的停止标志同步置位，不再继续切换账号。
+            if self.cancelled:
+                return
+            # 按进程存活判断（不依赖窗口）：窗口销毁后进程可能仍存活片刻。
+            # 全进程扫描是同步 IO，放到线程里免得每秒卡一次事件循环
+            alive = False
+            for name in _BGI_GAME_PROCESS_NAMES:
+                if await asyncio.to_thread(find_pids_by_name, name):
+                    alive = True
+                    break
+            if not alive:
+                logger.info("原神游戏进程已完全退出，继续下一账号")
+                return
+            await asyncio.sleep(_GAME_EXIT_POLL_INTERVAL)
+        logger.warning(
+            f"等待原神游戏进程退出超时（{_GAME_EXIT_WAIT_SECONDS:g}s），继续下一账号"
+        )
+
+    async def _bgi_alive(self) -> bool:
+        """是否还有任意 BetterGI 存活。
+
+        BGI 自己会重启并提权（它的设置里要求管理员、或启动游戏需要管理员时会这样），重启后
+        **MAS 启动时跟踪的那个 PID 已经退出**，而真正的任务在**新进程**里继续跑、日志也仍写在
+        同一个文件里。所以「进程是否还在」必须按进程名判断：只看跟踪 PID 会把这种自重启误判成
+        「在完成任务前退出」，白跑满 3 次重试（2026-09-15 实机：MAS 报 3 次失败，而 BGI 其实
+        已把游戏启动并跑完了一条龙）。
+        """
+        if await self.bettergi_process_manager.is_running():
+            return True
+        return bool(await asyncio.to_thread(find_pids_by_name, _BGI_TRACK_PROCESS_NAME))
+
+    async def _wait_for_bgi_result(self) -> None:
+        """等日志结论，并在进程退出且没有结论时及时唤醒。"""
+        while not self.wait_event.is_set():
+            if not await self._bgi_alive():
+                # 给日志监控一次读取终态日志的机会；BetterGI 自重启也可能在此窗口内重新出现。
+                try:
+                    await asyncio.wait_for(
+                        self.wait_event.wait(), timeout=_BGI_RESULT_LOG_GRACE_SECONDS
+                    )
+                    return
+                except asyncio.TimeoutError:
+                    if await self._bgi_alive():
+                        continue
+                # 日志回调可能在进程扫描期间识别出成功或失败，结果以回调为准。
+                if self.wait_event.is_set():
+                    return
+                if self.cur_user_log.status == "Success!":
+                    self.wait_event.set()
+                    return
+                if self.cur_user_log.status == "未开始监看日志":
+                    await self.cur_user_log.set_state(
+                        status="BetterGI 启动后立即退出（可能有旧实例在运行）"
+                    )
+                    await self.cur_user_item.set_state(status="异常")
+                elif self.cur_user_log.status == "BetterGI 正常运行中":
+                    await self.cur_user_log.set_state(
+                        status="BetterGI 在完成任务前退出"
+                    )
+                    await self.cur_user_item.set_state(status="异常")
+                self.wait_event.set()
+                return
+            try:
+                await asyncio.wait_for(self.wait_event.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+
+    async def kill_managed_process(self) -> bool:
+        """中止 BetterGI 进程（游戏进程由 BetterGI 自身管理）。
+
+        Returns:
+            bool: 已确认无 BetterGI 残留时返回 True；仍有实例存活（MAS 无权终止它）时返回
+                False——BGI 单实例，带参启动会被已有实例吞掉（任务卡住、游戏不启动），
+                调用方必须据此中止而不是继续启动。
+                注意 ``process.kill_process`` 对「读不到 exe 路径」的提权进程会归入
+                uncertain_pids 而漏判为成功，故末尾必须按进程名复核一遍。
+        """
+        if self.bettergi_process_manager is not None:
+            try:
+                point(self, "stop_script")
+                await self.bettergi_process_manager.kill()
+            except Exception as e:
+                logger.opt(exception=True).warning(
+                    f"通过进程管理器中止 BetterGI 进程失败: {e}"
+                )
+        if self.script_exe_path is not None:
+            try:
+                await process.kill_process(self.script_exe_path)
+            except Exception as e:
+                logger.opt(exception=True).warning(f"中止 BetterGI 主进程失败: {e}")
+
+        remaining = await _wait_bgi_exit()
+        if remaining:
+            logger.warning(
+                f"BetterGI 进程仍存活（PID: {remaining}）：{_BGI_UNKILLABLE_HINT}"
+            )
+            return False
+        return True
+
+    async def _append_step_details(self, steps: list[dict]) -> None:
+        """由专项固定分步快照、处理转换异常，并在宿主线程交付。"""
+        if self.push_log_mode == "关闭":
+            return
+        snapshot = [dict(step) for step in steps]
+
+        async def deliver() -> None:
+            try:
+                entries = await asyncio.to_thread(steps_to_push_log, snapshot)
+                for entry in entries:
+                    self.push_log.append(entry)
+                for step in snapshot:
+                    if name := step.get("task"):
+                        point(self, "special", key=name, state=step_state(step))
+            except Exception:
+                logger.opt(exception=True).warning("BetterGI 节点结果交付失败")
+
+        task = asyncio.create_task(deliver())
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        task.result()
+        if cancelled is not None:
+            raise cancelled
+
+    async def run_user_scripts_before(self) -> None:
+        """执行账号级任务前脚本；每账号一次，先于全部重试。"""
+
+        self._user_scripts_started = True
+        if getattr(self.cur_user_config.info, "if_script_before_task", False):
+            await execute_script_task(
+                getattr(self.cur_user_config.info, "script_before_task", None),
+                "脚本前任务",
+            )
+
+    async def run_user_scripts_after(self) -> None:
+        """执行账号级任务后脚本；前置未执行过时跳过，保证成对且只一次。"""
+
+        if not self._user_scripts_started:
+            return
+        self._user_scripts_started = False
+        if getattr(self.cur_user_config.info, "if_script_after_task", False):
+            try:
+                await execute_script_task(
+                    getattr(self.cur_user_config.info, "script_after_task", None),
+                    "脚本后任务",
+                )
+            except Exception as error:
+                message = f"账号任务后脚本执行失败：{error}"
+                logger.opt(exception=True).warning(message)
+                logs = self.cur_user_item.iter_history_logs()
+                if logs:
+                    await logs[-1][1].append_content(message + "\n")

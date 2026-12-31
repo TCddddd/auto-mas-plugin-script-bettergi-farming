@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 1,
+  "pages": {
+    "script": {
+      "web": {
+        "entry": "script.js",
+        "panelApi": 2,
+        "styles": ["script.css"]
+      }
+    },
+    "user": {
+      "web": {
+        "entry": "user.js",
+        "panelApi": 2,
+        "styles": ["user.css"]
+      }
+    }
+  },
+  "bindings": [
+    {"surface": "script", "scriptType": "BetterGIFarming", "page": "script"},
+    {"surface": "user", "scriptType": "BetterGIFarming", "page": "user"}
+  ]
+}

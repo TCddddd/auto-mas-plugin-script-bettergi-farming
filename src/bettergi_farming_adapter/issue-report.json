@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "reports": [
+    {
+      "configType": "BetterGIFarmingConfig",
+      "archivePrefix": "bettergi",
+      "installationPathField": "RootPath",
+      "recentInstallationFiles": [
+        {
+          "directory": "log",
+          "archiveDirectory": "log",
+          "prefix": "better-genshin-impact",
+          "extension": ".log",
+          "order": "modified",
+          "limit": 1
+        }
+      ],
+      "diagnosticDirectories": [
+        "bgi-account-switch"
+      ],
+      "displayName": "BetterGI锄大地"
+    }
+  ]
+}
