@@ -524,7 +524,7 @@
   "plugins.bettergi_farming_adapter.panel.editor.bettergiSharedConfigHowTo2": "キュー・チーム・タスク設定は共有設定を使う全アカウントで共用され、変更は即座に反映されます。アカウント・サーバー・通知はアカウントごとに保存されます。",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiConfigure": "BetterGI を設定",
   "plugins.bettergi_farming_adapter.scripts.type.BetterGIFarming": "BetterGI锄大地",
-  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGI": "原神 BGI 専用の一条龍自動化スクリプト",
+  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGIFarming": "原神 BGI 専用の一条龍自動化スクリプト",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEmpty": "パーティーがありません。「パーティーを追加」から設定してください",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEditTitle": "チームを編集",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamOpenStrategyDir": "戦略フォルダーを開く",

@@ -524,7 +524,7 @@
   "plugins.bettergi_farming_adapter.panel.editor.bettergiMasConfigHowTo2": "Änderungen an der Warteschlange, den Teams und den Aufgabeneinstellungen hier werden sofort wirksam, ohne BetterGI zu öffnen; wechseln Sie zu Native, um sie stattdessen von BetterGI verwalten zu lassen.",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiConfigure": "BetterGI einrichten",
   "plugins.bettergi_farming_adapter.scripts.type.BetterGIFarming": "BetterGI锄大地",
-  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGI": "OneDragon-Automatisierungsskript für Genshin Impact (BetterGI)",
+  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGIFarming": "OneDragon-Automatisierungsskript für Genshin Impact (BetterGI)",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEmpty": "Noch keine Teams. Klicken Sie zum Starten auf \"Team hinzufügen\".",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEditTitle": "Team bearbeiten",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamOpenStrategyDir": "Strategieordner öffnen",

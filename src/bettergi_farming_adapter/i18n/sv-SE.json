@@ -524,7 +524,7 @@
   "plugins.bettergi_farming_adapter.panel.editor.bettergiMasConfigHowTo2": "Ändringar av kö, lag och aktivitetsinställningar här träder i kraft omedelbart utan att öppna BetterGI; byt till Native för att låta BetterGi hantera dem istället.",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiConfigure": "Konfigurera BetterGI",
   "plugins.bettergi_farming_adapter.scripts.type.BetterGIFarming": "BetterGI锄大地",
-  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGI": "OneDragon-skript för automatisering i Genshin Impact (BetterGI)",
+  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGIFarming": "OneDragon-skript för automatisering i Genshin Impact (BetterGI)",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEmpty": "Inga lag ännu. Klicka på \"Lägg till lag\" för att börja.",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEditTitle": "Redigera lag",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamOpenStrategyDir": "Öppna strategimappen",

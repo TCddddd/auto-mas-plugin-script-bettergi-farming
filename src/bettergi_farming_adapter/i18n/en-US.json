@@ -524,7 +524,7 @@
   "plugins.bettergi_farming_adapter.panel.editor.bettergiSharedConfigHowTo2": "The queue, teams and task settings are shared by every account using the shared configuration and take effect immediately; account, server and notification settings stay per account.",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiConfigure": "Configure BetterGI",
   "plugins.bettergi_farming_adapter.scripts.type.BetterGIFarming": "BetterGI锄大地",
-  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGI": "Genshin OneDragon automation script (BetterGI)",
+  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGIFarming": "Genshin OneDragon automation script (BetterGI)",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEmpty": "No teams yet. Click \"Add team\" to start.",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEditTitle": "Edit team",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamOpenStrategyDir": "Open strategy folder",

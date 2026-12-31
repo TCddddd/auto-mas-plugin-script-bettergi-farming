@@ -524,7 +524,7 @@
   "plugins.bettergi_farming_adapter.panel.editor.bettergiMasConfigHowTo2": "佇列、隊伍與任務設定在這裡修改後立即生效，無需開啟 BetterGI 介面；切換到「原生配置」後改由 BetterGI 自行管理。",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiConfigure": "配置 BetterGI",
   "plugins.bettergi_farming_adapter.scripts.type.BetterGIFarming": "BetterGI锄大地",
-  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGI": "原神BGI專項一條龍腳本",
+  "plugins.bettergi_farming_adapter.scripts.create.typeDesc.BetterGIFarming": "原神BGI專項一條龍腳本",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEmpty": "暫無隊伍，點選「新增隊伍」開始配置",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamEditTitle": "編輯隊伍",
   "plugins.bettergi_farming_adapter.panel.editor.bettergiTeamOpenStrategyDir": "開啟策略目錄",
